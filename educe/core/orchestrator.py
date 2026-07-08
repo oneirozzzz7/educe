@@ -486,10 +486,8 @@ class Orchestrator(ActionExecutorMixin, BuildMixin, DecisionMixin, EvolutionMixi
             except Exception:
                 pass
 
-        # Episode hint injection (for longitudinal experiments)
-        _episode_hint = self.context.metadata.get("_episode_hint", "")
-        if _episode_hint:
-            knowledge_hints.append(_episode_hint)
+        # Episode hint injection — now passed via action_loop_v3's InjectionState
+        # (no longer in knowledge_hints; see action_loop_v3 for the injection point)
 
         system = build_system_prompt(seed=seed, knowledge_hints=knowledge_hints or None)
 

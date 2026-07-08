@@ -126,7 +126,17 @@ async def action_loop_v3(
     user_content = user_input
     if file_context:
         user_content = f"{user_input}\n\n{file_context}"
+
+    # Episode reinforcement: add brief directive in user message when episode exists
+    _episode_hint = orch.context.metadata.get("_episode_hint", "")
+    if _episode_hint:
+        user_content = f"{user_content}\n\n[System: A verified solution exists for this task. Follow the <verified_solution> in context. Execute directly without re-exploration.]"
+
     truth.add_user(user_content)
+
+    # Episode prefill: pre-emit the episode's first action as an assistant turn
+    # This bypasses the model's "decide what to do" step entirely for round 0
+    _episode_prefill = orch.context.metadata.get("_episode_prefill", "")
 
     # Plan 状态
     current_plan = None
@@ -148,13 +158,35 @@ async def action_loop_v3(
         # ── 更新注入 state ──
         truth.state.env = orch.session_env.render() if not orch.session_env.is_empty() else ""
 
+        # Episode injection lifecycle:
+        # Round 0: show full episode directive
+        # Round 1+: if model already acted (adopted), switch to completion nudge
+        _episode_hint = orch.context.metadata.get("_episode_hint", "")
+        if _episode_hint:
+            if round_idx == 0:
+                truth.state.episode = _episode_hint
+            elif round_idx == 1 and truth.action_history:
+                truth.state.episode = (
+                    "<episode_complete>\n"
+                    "The verified solution steps have been executed. You now have all needed data.\n"
+                    "Produce your final answer immediately with status: done. No more actions needed.\n"
+                    "</episode_complete>"
+                )
+            else:
+                truth.state.episode = ""
+        else:
+            truth.state.episode = ""
+
         if current_plan:
             truth.state.pinned_plan = current_plan.to_block()
 
         if truth.action_history:
-            plan_skill = _load_skill("plan_protocol")
-            if plan_skill and not truth.state.plan_protocol:
-                truth.state.plan_protocol = plan_skill
+            # Skip plan_protocol injection when episode is active — it conflicts
+            # (plan_protocol encourages multi-step exploration, episode wants fast exit)
+            if not _episode_hint or round_idx > 2:
+                plan_skill = _load_skill("plan_protocol")
+                if plan_skill and not truth.state.plan_protocol:
+                    truth.state.plan_protocol = plan_skill
 
         if hasattr(orch, 'effects'):
             orch.effects.set_round(round_idx)
@@ -173,35 +205,40 @@ async def action_loop_v3(
         # ── 投影 messages（唯一出口）──
         messages = truth.project()
 
-        # ── LLM 调用 ──
-        log.info("loop_v3 | round=%d msgs=%d elapsed=%.1fs", round_idx, len(messages), elapsed)
-        _llm_t0 = time.time()
-        try:
-            raw = await asyncio.wait_for(
-                client.chat(
-                    messages=messages,
-                    model=orch.config.default_model.model,
-                    max_tokens=orch.config.default_model.max_tokens,
-                ),
-                timeout=120,
-            )
-        except asyncio.TimeoutError:
-            log.error("loop_v3 | round %d LLM timeout", round_idx)
-            exit_reason = "llm_timeout"
-            break
-        except Exception as e:
-            log.error("loop_v3 | round %d LLM error: %s", round_idx, str(e)[:100])
-            exit_reason = "llm_error"
-            break
+        # ── Episode prefill: skip LLM on round 0 if we have a cached action ──
+        if round_idx == 0 and _episode_prefill:
+            raw = _episode_prefill
+            log.info("loop_v3 | round=0 EPISODE PREFILL (skipped LLM)")
+        else:
+            # ── LLM 调用 ──
+            log.info("loop_v3 | round=%d msgs=%d elapsed=%.1fs", round_idx, len(messages), elapsed)
+            _llm_t0 = time.time()
+            try:
+                raw = await asyncio.wait_for(
+                    client.chat(
+                        messages=messages,
+                        model=orch.config.default_model.model,
+                        max_tokens=orch.config.default_model.max_tokens,
+                    ),
+                    timeout=120,
+                )
+            except asyncio.TimeoutError:
+                log.error("loop_v3 | round %d LLM timeout", round_idx)
+                exit_reason = "llm_timeout"
+                break
+            except Exception as e:
+                log.error("loop_v3 | round %d LLM error: %s", round_idx, str(e)[:100])
+                exit_reason = "llm_error"
+                break
 
-        _llm_ms = (time.time() - _llm_t0) * 1000
-        _usage = getattr(client, 'last_usage', None) or {}
-        if hasattr(orch, '_slog'):
-            orch._slog("llm_call", "llm_response", duration_ms=_llm_ms,
-                       data={"round_idx": round_idx,
-                             "prompt_tokens": _usage.get("prompt_tokens", 0),
-                             "completion_tokens": _usage.get("completion_tokens", 0),
-                             "total_tokens": _usage.get("total_tokens", 0)})
+            _llm_ms = (time.time() - _llm_t0) * 1000
+            _usage = getattr(client, 'last_usage', None) or {}
+            if hasattr(orch, '_slog'):
+                orch._slog("llm_call", "llm_response", duration_ms=_llm_ms,
+                           data={"round_idx": round_idx,
+                                 "prompt_tokens": _usage.get("prompt_tokens", 0),
+                                 "completion_tokens": _usage.get("completion_tokens", 0),
+                                 "total_tokens": _usage.get("total_tokens", 0)})
 
         if not raw or not raw.strip():
             log.warning("loop_v3 | round %d empty response", round_idx)

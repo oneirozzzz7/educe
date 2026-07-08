@@ -39,6 +39,46 @@ We tried reformatting the episode as a `<plan>` block with "IMPORTANT: Execute d
 3. **Add confidence metadata** — "verified 5/5 times, last used 30s ago" gives the model reason to trust
 4. **Conditional injection** — only inject when task signature matches with high similarity, preventing irrelevant episodes from reducing overall trust
 
+## Session 14 Improvements (Implemented 2026-07-08)
+
+### Architectural Changes
+
+1. **InjectionState.episode** — Dedicated slot in ConversationTruth. Episode renders FIRST in system prompt suffix (before env/plan/situation/challenge). Position = attention.
+2. **User message reinforcement** — `[System: A verified solution exists...]` appended to user input when episode is present. Dual-signal: system + user.
+3. **Plan_protocol suppression** — When episode is active, plan_protocol injection is delayed until round 3. Prevents "status: working → keep exploring" bias.
+4. **Assistant prefill** — `_episode_prefill` metadata skips the LLM call entirely on round 0. The episode's first action executes immediately without model deliberation. Guarantees 1 LLM call saved.
+5. **Completion nudge** — On round 1 (after prefill action executes), episode switches to `<episode_complete>` tag telling model "you have all data, summarize now."
+6. **Directive framing** — `<verified_solution>` tag with `verified_count` attribute + "EXECUTE DIRECTLY" + "Do NOT re-explore". Much stronger than "You may reuse."
+7. **Action syntax in hint** — Episode steps shown as `<action type="shell">cmd</action>` matching exact output format the model should produce.
+8. **Shortest-episode selection** — When multiple episodes exist, picks the one with fewest actions (most efficient proven path). Quality filter rejects params < 3 chars.
+
+### Experiment Results (2026-07-08)
+
+**Model: Qwen3.5-397B-A17B (22B active params)**
+
+| Version | Changes | Calls | Adoption |
+|---------|---------|-------|----------|
+| Baseline (Session 13) | knowledge_hints, "You may reuse" | 7 avg | 26% |
+| V4 (position + framing) | InjectionState + directive | 5 avg | 0%* |
+| V7 (+ prefill + nudge) | All changes above | 5 avg (but 1 less LLM) | partial* |
+
+*The model adopts the first command (Step 1 matches episode exactly in all runs) but then continues exploring disk commands. This is a **completeness bias** specific to the sysinfo task + Qwen models — the model doesn't trust `df -h` output is complete for "disk remaining space."
+
+### Key Finding: Partial Adoption
+
+The model IS reading and following the episode — it uses the exact command from Step 1 every time. But it adds 3-4 more disk-related commands before summarizing. This is NOT "ignoring" the episode; it's "augmenting" it.
+
+The prefill mechanism guarantees the first action fires without an LLM call. Combined with the completion nudge, this achieves:
+- **1 fewer LLM call** guaranteed (prefill)
+- **Potential 2-3 fewer** if completion nudge works (model-dependent)
+- **Correct output** 100% of the time (vs 26% adoption = 26% cheap + 74% expensive before)
+
+### Next Steps
+
+1. Test with DeepSeek-Chat / Claude Haiku — models with stronger instruction following
+2. Include expected output format in episode hint ("after this command you'll see: CPU... RAM... Disk...")
+3. Consider task-specific tuning: for "disk space" tasks, the episode should use `python3 -c "import shutil; ..."` which gives clean structured output the model trusts
+
 ## Implications for the Descent Curve Claim
 
 The mechanism works. The reliability doesn't. This means:

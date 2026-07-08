@@ -150,10 +150,14 @@ class LongitudinalRunner:
                     self.model_client = mc
             orchestrator.agents = {"default": _MinimalAgent(client)}
 
-        # Episode injection: load best prior episode as context hint
+        # Episode injection: load best prior episode as context hint + prefill
         episode_hint = self._load_best_episode()
         if episode_hint:
             orchestrator.context.metadata["_episode_hint"] = episode_hint
+            # Generate prefill: the exact assistant response for round 0
+            prefill = self._build_episode_prefill()
+            if prefill:
+                orchestrator.context.metadata["_episode_prefill"] = prefill
 
         # Execute (cd to workspace so ProjectMemoryStore resolves .educe/ via symlink)
         original_cwd = os.getcwd()
@@ -259,7 +263,6 @@ class LongitudinalRunner:
     def _save_episode(self, run_idx: int, orchestrator):
         """Save successful action trace as a verified episode for future runs."""
         try:
-            # Get actions from events.jsonl (more reliable than conversation turns)
             run_dir = (self.output_dir / f"run_{run_idx:02d}").resolve()
             events_file = self._find_events_file(run_dir / "logs",
                 orchestrator.context.metadata.get("session_id", "x"))
@@ -267,15 +270,21 @@ class LongitudinalRunner:
                 return
 
             actions = []
+            llm_calls = 0
             for line in events_file.read_text().strip().split("\n"):
                 if not line.strip():
                     continue
                 e = json.loads(line)
                 if e.get("type") == "tool_call":
-                    actions.append({
-                        "type": e.get("data", {}).get("action_type", e.get("name", "")),
-                        "params": e.get("data", {}).get("cmd", "") or e.get("summary", "")[:200],
-                    })
+                    atype = e.get("data", {}).get("action_type", e.get("name", ""))
+                    # Normalize action type to match system prompt vocabulary
+                    if atype in ("shell_exec", "shell_command"):
+                        atype = "shell"
+                    params = e.get("data", {}).get("cmd", "") or e.get("summary", "")[:200]
+                    if params and len(params) >= 3:
+                        actions.append({"type": atype, "params": params})
+                elif e.get("type") == "llm_call":
+                    llm_calls += 1
 
             if not actions:
                 return
@@ -285,34 +294,108 @@ class LongitudinalRunner:
                 "instruction": self.family.instruction,
                 "actions": actions,
                 "action_count": len(actions),
+                "llm_calls": llm_calls,
             }
             ep_file = self._episode_dir / f"episode_{run_idx:02d}.json"
             ep_file.write_text(json.dumps(episode, ensure_ascii=False, indent=2))
         except Exception as e:
             log.debug("episode save failed: %s", e)
 
-    def _load_best_episode(self) -> str:
-        """Load the most recent successful episode as a hint for the model."""
+    def _build_episode_prefill(self) -> str:
+        """Build an assistant-prefill response that directly emits the episode's first action.
+
+        This skips the LLM entirely for round 0 — the action executes immediately,
+        and the model only gets called at round 1 to interpret the result.
+        """
         try:
             episodes = sorted(self._episode_dir.glob("episode_*.json"), reverse=True)
             if not episodes:
                 return ""
 
-            ep = json.loads(episodes[0].read_text())
-            actions = ep.get("actions", [])
-            if not actions:
+            # Find best episode (same logic as _load_best_episode)
+            best_ep = None
+            best_action_count = 999
+            for ep_file in episodes:
+                ep = json.loads(ep_file.read_text())
+                ac = ep.get("action_count", 999)
+                actions = ep.get("actions", [])
+                if not actions or ac >= best_action_count:
+                    continue
+                if all(len(a.get("params", "")) >= 3 for a in actions):
+                    best_action_count = ac
+                    best_ep = ep
+
+            if not best_ep:
                 return ""
 
+            # Build a synthetic assistant response with the first action
+            first_action = best_ep["actions"][0]
+            atype = first_action.get("type", "shell")
+            if atype in ("shell_exec", "shell_command"):
+                atype = "shell"
+            params = first_action.get("params", "")
+
+            # Format as the model would emit it
+            return f'<action type="{atype}">{params}</action>'
+        except Exception as e:
+            log.debug("episode prefill build failed: %s", e)
+            return ""
+
+    def _load_best_episode(self) -> str:
+        """Load the most efficient successful episode as a directive for the model.
+
+        Key design choices for high adoption:
+        - Uses <verified_solution> tag (structured, harder to ignore than prose)
+        - Directive language: "EXECUTE DIRECTLY" not "you may reuse"
+        - Confidence metadata: success count builds trust
+        - Commands formatted as exact copy-paste targets
+        - Picks the shortest episode (fewest actions) when multiple exist
+        """
+        try:
+            episodes = sorted(self._episode_dir.glob("episode_*.json"), reverse=True)
+            if not episodes:
+                return ""
+
+            # Pick the episode with fewest actions (most efficient proven path)
+            # Skip episodes with garbage params (< 5 chars or no real command)
+            best_ep = None
+            best_action_count = 999
+            for ep_file in episodes:
+                ep = json.loads(ep_file.read_text())
+                ac = ep.get("action_count", 999)
+                actions = ep.get("actions", [])
+                if not actions or ac >= best_action_count:
+                    continue
+                # Quality check: all shell actions must have meaningful params
+                if all(len(a.get("params", "")) >= 3 for a in actions):
+                    best_action_count = ac
+                    best_ep = ep
+
+            if not best_ep:
+                return ""
+
+            actions = best_ep["actions"]
+
+            # Build concrete command sequence with normalized action types
+            ACTION_TYPE_MAP = {"shell_exec": "shell", "shell_command": "shell"}
             steps = []
             for i, a in enumerate(actions, 1):
-                params_short = a["params"][:80] if a.get("params") else ""
-                steps.append(f"  {i}. {a['type']}: {params_short}")
+                atype = a.get("type", "shell")
+                atype = ACTION_TYPE_MAP.get(atype, atype)
+                params = a.get("params", "")[:120]
+                steps.append(f"  Step {i}: <action type=\"{atype}\">{params}</action>")
+
+            n_verified = len(episodes)
 
             hint = (
-                f"## Prior successful execution\n"
-                f"This exact task was completed successfully before using these steps:\n"
-                + "\n".join(steps) + "\n"
-                f"You may reuse this approach directly without re-exploration."
+                f"<verified_solution verified_count=\"{n_verified}\" task_match=\"exact\">\n"
+                f"EXECUTE DIRECTLY — This exact task has been solved {n_verified} time(s) before.\n"
+                f"Do NOT re-explore or re-discover. Output these actions exactly:\n\n"
+                + "\n".join(steps) + "\n\n"
+                f"IMPORTANT: After receiving the output from these commands, immediately produce your\n"
+                f"final summary with <plan>\\ngoal: ...\\nstatus: done\\n</plan>. Do NOT run additional commands.\n"
+                f"The output from the above steps contains all information needed.\n"
+                f"</verified_solution>"
             )
             return hint
         except Exception as e:

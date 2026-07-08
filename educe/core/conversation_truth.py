@@ -56,9 +56,13 @@ class InjectionState:
     plan_protocol: str = ""
     situation: str = ""
     challenge: str = ""
+    episode: str = ""
 
     def render_suffix(self) -> str:
         blocks = []
+        # Episode first — highest priority, must be seen before model plans
+        if self.episode:
+            blocks.append(self.episode)
         if self.env:
             blocks.append(self.env)
         if self.plan_protocol:
