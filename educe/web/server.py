@@ -128,57 +128,7 @@ def create_app(config: EduceConfig | None = None) -> Any:
         html_path = templates_dir / "index.html"
         if html_path.exists():
             return HTMLResponse(html_path.read_text())
-        return HTMLResponse("<h1>Educe Web UI</h1><p>Template not found</p>")
-
-    def _load_skeleton_episode(instruction: str) -> dict | None:
-        """Load best episode for skeleton preview (needs actions + output_sample)."""
-        for d in [Path(".educe/episodes"), Path(".educe/descent")]:
-            if not d.exists():
-                continue
-            for f in d.rglob("episode_*.json"):
-                try:
-                    ep = json.loads(f.read_text())
-                    if ep.get("active") is False:
-                        continue
-                    if ep.get("actions") and ep.get("output_sample"):
-                        return ep
-                except Exception:
-                    continue
-        return None
-
-    def _compute_placeholder(orchestrator, session_id: str) -> str:
-        """Compute contextual placeholder based on session state and episode memory."""
-        meta = orchestrator.context.metadata
-        phase = orchestrator.state.phase if hasattr(orchestrator, "state") else "idle"
-
-        # Phase-based
-        if phase == "building":
-            return "Add context while I work..."
-
-        # Post-error
-        last_events = orchestrator.state.events[-3:] if hasattr(orchestrator, "state") else []
-        if any(e.get("type") == "error" for e in last_events):
-            return "Try a different approach, or ask me to debug..."
-
-        # Episode awareness
-        ep_count = 0
-        try:
-            for d in [Path(".educe/episodes"), Path(".educe/descent")]:
-                if d.exists():
-                    ep_count += len(list(d.rglob("episode_*.json")))
-        except Exception:
-            pass
-
-        # Session depth
-        n_events = len(orchestrator.state.events) if hasattr(orchestrator, "state") else 0
-
-        if ep_count > 5 and n_events > 8:
-            return "继续，或者换个任务..."
-        if ep_count > 0:
-            return "下一步？"
-        if n_events > 3:
-            return "可以修改、继续，或换一个..."
-        return ""
+        return HTMLResponse("<h1>DeepForge Web UI</h1><p>Template not found</p>")
 
     @app.get("/api/status")
     async def status():
@@ -253,39 +203,6 @@ def create_app(config: EduceConfig | None = None) -> Any:
             return {"status": "ok"}
         except Exception as e:
             return {"status": "error", "message": str(e)}
-
-    @app.get("/api/strata")
-    async def strata():
-        """Knowledge geology — maturity distribution for the Strata indicator."""
-        from educe.core.unified_store import UnifiedKnowledgeStore
-        try:
-            store = UnifiedKnowledgeStore(Path(".educe/unified"))
-            catalog = store._catalog
-            layers = {"observation": 0, "experience": 0, "pattern": 0, "template": 0}
-            for e in catalog:
-                m = e.get("maturity", "observation")
-                layers[m] = layers.get(m, 0) + 1
-            total = sum(layers.values())
-            # Read timestamps from entry files (lightweight scan)
-            earliest, latest = float("inf"), 0.0
-            for f in store.entries_dir.glob("*.json"):
-                try:
-                    entry = json.loads(f.read_text())
-                    ts = entry.get("created_at", 0)
-                    if ts and ts < earliest:
-                        earliest = ts
-                    if ts and ts > latest:
-                        latest = ts
-                except Exception:
-                    pass
-            return {
-                "layers": layers,
-                "total": total,
-                "earliest": earliest if earliest != float("inf") else 0,
-                "latest": latest,
-            }
-        except Exception:
-            return {"layers": {"observation": 0, "experience": 0, "pattern": 0, "template": 0}, "total": 0, "earliest": 0, "latest": 0}
 
     @app.get("/api/stats")
     async def stats():
@@ -974,240 +891,6 @@ def create_app(config: EduceConfig | None = None) -> Any:
         except PermissionError:
             return {"exists": True, "entries": [], "error": "permission denied"}
 
-    @app.get("/api/experience")
-    async def get_experience():
-        """Return episode experience stats for frontend display."""
-        import json as _json_exp
-        ep_dir = Path(".educe/episodes")
-        if not ep_dir.exists():
-            ep_dir = Path(".educe/descent")
-        result = {"total_episodes": 0, "avg_savings_pct": 0, "top_skills": []}
-        try:
-            ep_files = list(ep_dir.rglob("episode_*.json"))
-            if not ep_files:
-                return result
-            families = {}
-            savings = []
-            for f in ep_files:
-                ep = _json_exp.loads(f.read_text())
-                ac = ep.get("action_count", 0)
-                bl = ep.get("llm_calls", 0)
-                fam = ep.get("instruction", "")[:30]
-                if bl > 0 and ac > 0:
-                    savings.append(round((1 - ac / bl) * 100))
-                if fam not in families:
-                    families[fam] = {"task": fam, "episodes": 0, "best_actions": 999}
-                families[fam]["episodes"] += 1
-                families[fam]["best_actions"] = min(families[fam]["best_actions"], ac)
-            result["total_episodes"] = len(ep_files)
-            result["avg_savings_pct"] = round(sum(savings) / len(savings)) if savings else 0
-            result["top_skills"] = sorted(families.values(), key=lambda x: x["episodes"], reverse=True)[:3]
-        except Exception:
-            pass
-        return result
-
-    @app.post("/api/episode/verdict")
-    async def episode_verdict(request: Request):
-        """User approves or rejects a learned episode."""
-        body = await request.json()
-        instruction = body.get("instruction", "")
-        verdict = body.get("verdict", "")  # "promote" or "reject"
-        if not instruction or verdict not in ("promote", "reject"):
-            return {"ok": False, "error": "invalid params"}
-        # Find and update matching episode files
-        updated = 0
-        for d in [Path(".educe/episodes"), Path(".educe/descent")]:
-            if not d.exists():
-                continue
-            for f in d.rglob("episode_*.json"):
-                try:
-                    ep = json.loads(f.read_text())
-                    if ep.get("instruction", "") == instruction:
-                        if verdict == "reject":
-                            ep["active"] = False
-                        else:
-                            ep["confidence"] = min(1.0, ep.get("confidence", 0.5) + 0.3)
-                        f.write_text(json.dumps(ep, ensure_ascii=False, indent=2))
-                        updated += 1
-                except Exception:
-                    continue
-        return {"ok": True, "updated": updated, "verdict": verdict}
-
-    @app.get("/api/pulse")
-    async def get_pulse():
-        """Return user's top task patterns + session stats for personalized welcome."""
-        from collections import Counter
-        patterns: Counter = Counter()
-        total_sessions = 0
-        for d in [Path(".educe/episodes"), Path(".educe/descent")]:
-            if not d.exists():
-                continue
-            for f in d.rglob("episode_*.json"):
-                try:
-                    ep = json.loads(f.read_text())
-                    inst = ep.get("instruction", "")
-                    if inst and len(inst) > 5:
-                        patterns[inst] += 1
-                        total_sessions += 1
-                except Exception:
-                    continue
-        if total_sessions < 3:
-            return {"patterns": [], "sessionCount": total_sessions, "confidence": 0, "savingsPct": 0}
-        top = [p for p, _ in patterns.most_common(3)]
-        confidence = min(1.0, total_sessions / 20)
-        return {"patterns": top, "sessionCount": total_sessions, "confidence": round(confidence, 2), "savingsPct": 0}
-
-    @app.get("/api/maturation")
-    async def maturation_note():
-        """What matured since the user's last visit. Returns null if nothing noteworthy."""
-        import time as _time_mat
-        snapshot_path = Path(".educe/last_visit.json")
-        now = _time_mat.time()
-        prev = {"ts": 0, "episodes": 0}
-        if snapshot_path.exists():
-            try:
-                prev = json.loads(snapshot_path.read_text())
-            except Exception:
-                pass
-        # Count current episodes
-        ep_count = 0
-        for d in [Path(".educe/episodes"), Path(".educe/descent")]:
-            if d.exists():
-                ep_count += len(list(d.rglob("episode_*.json")))
-        # Save snapshot
-        snapshot_path.parent.mkdir(parents=True, exist_ok=True)
-        snapshot_path.write_text(json.dumps({"ts": now, "episodes": ep_count}))
-        # Compute delta
-        elapsed_hours = (now - prev["ts"]) / 3600 if prev["ts"] > 0 else 0
-        new_eps = ep_count - prev.get("episodes", 0)
-        if elapsed_hours < 1 or new_eps <= 0:
-            return {"note": None}
-        elapsed_str = f"{int(elapsed_hours)}h" if elapsed_hours < 48 else f"{int(elapsed_hours / 24)}d"
-        note = f"Since {elapsed_str} ago: {new_eps} new episode{'s' if new_eps != 1 else ''} consolidated."
-        return {"note": note}
-
-    @app.get("/api/completions")
-    async def get_completions():
-        """Return deduplicated episode instructions for ghost autocomplete."""
-        instructions = set()
-        for d in [Path(".educe/episodes"), Path(".educe/descent")]:
-            if d.exists():
-                for f in d.rglob("episode_*.json"):
-                    try:
-                        ep = json.loads(f.read_text())
-                        inst = ep.get("instruction", "")
-                        if inst and len(inst) > 5:
-                            instructions.add(inst)
-                    except Exception:
-                        continue
-        return {"instructions": sorted(instructions)}
-
-    @app.get("/api/reflection")
-    async def get_reflection():
-        """Generate a personalized 'Reflection' card — the system's view of the user."""
-        import json as _jr
-        from collections import Counter
-        from datetime import datetime
-
-        log_root = Path(".educe/logs/sessions")
-        if not log_root.exists():
-            return {"generated": False, "reason": "no_data"}
-
-        # Gather behavioral signals from session logs
-        hours = []
-        task_types = Counter()
-        total_requests = 0
-        repeat_tasks = Counter()
-
-        for date_dir in sorted(log_root.iterdir())[-14:]:  # last 14 days
-            if not date_dir.is_dir():
-                continue
-            for sess_dir in date_dir.iterdir():
-                events_file = sess_dir / "events.jsonl"
-                if not events_file.exists():
-                    continue
-                try:
-                    for line in events_file.read_text().splitlines()[:200]:
-                        evt = _jr.loads(line)
-                        if evt.get("type") == "lifecycle" and evt.get("name") == "ws_received":
-                            total_requests += 1
-                            ts = evt.get("timestamp", "")
-                            if ts:
-                                try:
-                                    h = datetime.fromisoformat(ts.replace("Z", "+00:00")).hour
-                                    hours.append(h)
-                                except Exception:
-                                    pass
-                            msg = evt.get("data", {}).get("user_message", "")[:50]
-                            if msg:
-                                repeat_tasks[msg] += 1
-                        if evt.get("type") == "lifecycle" and evt.get("name") == "request_complete":
-                            total_requests += 0  # already counted above
-                except Exception:
-                    continue
-
-        # Also count episode types
-        ep_count = 0
-        for d in [Path(".educe/episodes"), Path(".educe/descent")]:
-            if d.exists():
-                ep_count += len(list(d.rglob("episode_*.json")))
-
-        if total_requests < 5:
-            return {"generated": False, "reason": "insufficient_data"}
-
-        # Compute features
-        hour_dist = Counter(hours)
-        peak_hour = hour_dist.most_common(1)[0][0] if hour_dist else 12
-        night_pct = round(sum(1 for h in hours if h >= 22 or h < 6) / max(len(hours), 1) * 100)
-        morning_pct = round(sum(1 for h in hours if 6 <= h < 12) / max(len(hours), 1) * 100)
-        most_repeated = repeat_tasks.most_common(3)
-
-        # Generate label using LLM
-        model_cfg = config.default_model
-        from educe.models.router import ModelClient
-        client = ModelClient(api_key=model_cfg.api_key, base_url=model_cfg.base_url)
-
-        features_text = f"""用户行为数据（最近14天）：
-- 总请求数: {total_requests}
-- 活跃时段: 高峰在 {peak_hour}:00，{night_pct}% 在深夜(22-6点)，{morning_pct}% 在上午
-- 已积累 {ep_count} 条经验记忆
-- 最常重复的任务: {', '.join(f'"{t[0]}"({t[1]}次)' for t in most_repeated)}"""
-
-        label_prompt = f"""基于下面这个用户的行为数据，生成一张"Reflection卡片"。
-
-要求：
-1. 一个精准且略带调侃的身份标签（例如"凌晨调试的完美主义者"、"效率至上的脚本狂人"）
-2. 三条基于真实数据的观察句（简短、锐利、允许有一条轻微自嘲感）
-3. 风格：精准、克制、不谄媚。像一个了解你很久的搭档的评价。
-
-{features_text}
-
-输出 JSON:
-{{"label": "...", "observations": ["...", "...", "..."], "stat_highlight": "一个让人印象深刻的数字/统计"}}"""
-
-        try:
-            raw = await client.chat(
-                messages=[{"role": "user", "content": label_prompt}],
-                model=model_cfg.model,
-                max_tokens=300,
-            )
-            text = raw.strip()
-            if text.startswith("```"):
-                text = text.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-            data = _jr.loads(text)
-            return {
-                "generated": True,
-                "label": data.get("label", ""),
-                "observations": data.get("observations", []),
-                "stat_highlight": data.get("stat_highlight", ""),
-                "total_sessions": total_requests,
-                "peak_hour": peak_hour,
-                "episodes_learned": ep_count,
-            }
-        except Exception as e:
-            log.debug("reflection generation failed: %s", str(e)[:100])
-            return {"generated": False, "reason": "generation_failed"}
-
     @app.websocket("/ws/{session_id}")
     async def websocket_endpoint(websocket: WebSocket, session_id: str):
         await websocket.accept()
@@ -1275,8 +958,6 @@ def create_app(config: EduceConfig | None = None) -> Any:
                     evt = _json.loads(msg.content.replace("__TOOL_EVENT__", ""))
                     if evt.get("type") in ("tool_start", "tool_chunk", "tool_end", "tool_cancel",
                                            "evolution_propose", "evolution_crystallize", "reflex_bubble",
-                                           "episode_activated",
-                                           "intent_stream",
                                            "error"):
                         await websocket.send_json(evt)
                     else:
@@ -1297,7 +978,6 @@ def create_app(config: EduceConfig | None = None) -> Any:
                 "msg_type": msg.type.value,
                 "timestamp": msg.timestamp,
                 "has_files": "```filepath:" in msg.content or "<!DOCTYPE" in msg.content,
-                "render_hint": orchestrator.context.metadata.get("_render_hint", ""),
             })
 
         orchestrator.on_message(lambda msg: asyncio.ensure_future(send_message(msg)))
@@ -1783,86 +1463,9 @@ def create_app(config: EduceConfig | None = None) -> Any:
                 await websocket.send_json({"type": "status", "content": "thinking"})
                 orchestrator.context.metadata["session_id"] = session_id
 
-                # Deja vu: pre-execution recognition (fires before action loop)
-                try:
-                    from educe.core.deja_vu import recognize as _dv_recognize
-                    _dv = _dv_recognize(user_input, Path(".educe/episodes"))
-                    if not _dv:
-                        _dv = _dv_recognize(user_input, Path(".educe/descent"))
-                    if _dv:
-                        _dv_msg: dict = {
-                            "type": "deja_vu",
-                            "similarity": round(_dv.similarity, 2),
-                            "best_actions": _dv.best_episode_actions,
-                            "times_seen": _dv.times_seen,
-                            "confidence": _dv.confidence_word,
-                            "approach": _dv.approach_hint,
-                            "last_seen_ago": round(_dv.last_seen_ago),
-                        }
-                        # Skeleton preview for exact matches (instant response structure)
-                        if _dv.confidence_word == "exact":
-                            _skel = _load_skeleton_episode(user_input)
-                            if _skel:
-                                _dv_msg["skeleton"] = {
-                                    "actions": [{"type": a["type"], "params": a["params"][:80]} for a in _skel.get("actions", [])],
-                                    "output_sample": _skel.get("output_sample", "")[:300],
-                                }
-                        await websocket.send_json(_dv_msg)
-                        # Curiosity prompt: ask permission after 5+ repeats
-                        _curiosity_shown = orchestrator.context.metadata.setdefault("_curiosity_shown", set())
-                        if _dv.times_seen >= 5 and user_input[:40] not in _curiosity_shown:
-                            _curiosity_shown.add(user_input[:40])
-                            await websocket.send_json({
-                                "type": "curiosity_prompt",
-                                "instruction": user_input[:80],
-                                "times_seen": _dv.times_seen,
-                            })
-                except Exception:
-                    pass
-
-                # Unfold: for vague/high-level requests, generate visible plan concurrently
-                _unfold_active = False
-                _unfold_task = None
-                try:
-                    from educe.core.unfold import should_unfold, generate_plan as _unfold_gen
-                    _should_uf = should_unfold(user_input)
-                    if '_dv_msg' in dir() and _dv_msg.get("skeleton"):
-                        _should_uf = False
-                    if _should_uf:
-                        _uf_model_cfg = config.default_model
-                        from educe.models.router import ModelClient as _UfClient
-                        _uf_client = _UfClient(api_key=_uf_model_cfg.api_key, base_url=_uf_model_cfg.base_url)
-
-                        async def _do_unfold():
-                            nonlocal _unfold_active
-                            try:
-                                _plan = await _unfold_gen(user_input, _uf_client, _uf_model_cfg.model)
-                                if _plan:
-                                    await websocket.send_json({
-                                        "type": "unfold_plan",
-                                        "interpretation": _plan["interpretation"],
-                                        "steps": _plan["steps"],
-                                        "status": "ready",
-                                    })
-                                    _unfold_active = True
-                                    orchestrator.context.metadata["_unfold_active"] = True
-                                    orchestrator.context.metadata["_unfold_interpretation"] = _plan["interpretation"]
-                            except Exception:
-                                pass
-                        _unfold_task = asyncio.create_task(_do_unfold())
-                except Exception:
-                    pass
-
                 async def _run_and_sync():
                     try:
-                        # When unfold plan is active, append concise directive to user input
-                        _effective_input = user_input
-                        if _unfold_active:
-                            _effective_input = (
-                                f"{user_input}\n\n"
-                                "[系统提示：执行计划已展示给用户。你只需执行动作并给出简短结论（1-3句），不要解释过程。]"
-                            )
-                        await orchestrator.run(_effective_input, file_content=file_content)
+                        await orchestrator.run(user_input, file_content=file_content)
                     except asyncio.CancelledError:
                         log.info("session %s: task cancelled (superseded by new message)", session_id[:8])
                         if sl:
@@ -1877,14 +1480,7 @@ def create_app(config: EduceConfig | None = None) -> Any:
                                      summary=str(e)[:100],
                                      data={"request_id": _request_id, "error": str(e)[:200]})
                         try:
-                            _err_str = str(e)[:200]
-                            _is_timeout = "timeout" in _err_str.lower() or "timed out" in _err_str.lower()
-                            await websocket.send_json({
-                                "type": "error",
-                                "content": "Request timed out. You can try again." if _is_timeout else _err_str,
-                                "kind": "llm_stall" if _is_timeout else "runtime_error",
-                                "retryable": True,
-                            })
+                            await websocket.send_json({"type": "error", "content": str(e)[:200]})
                             await websocket.send_json({
                                 "type": "request_complete",
                                 "request_id": _request_id,
@@ -1905,38 +1501,14 @@ def create_app(config: EduceConfig | None = None) -> Any:
                     # 先让 event loop 执行排队的 send_chunk futures
                     await asyncio.sleep(0)
                     try:
-                        _meta = orchestrator.context.metadata
                         await websocket.send_json({
                             "type": "request_complete",
                             "request_id": _request_id,
                             "wall_ms": round(_wall_ms),
                             "success": True,
-                            "rounds": _meta.get("_last_loop_rounds", 0),
-                            "episode_baseline": _meta.get("_episode_baseline_llm_calls", 0),
-                            "episode_verified": _meta.get("_episode_verified_count", 0),
-                            "episode_used": bool(_meta.get("_episode_hint", "")),
                         })
                     except Exception:
                         pass
-
-                    # ═══ Episode Writer: save successful action traces for future recall ═══
-                    try:
-                        from educe.core.episode_writer import save_episode_from_session
-                        _ep_meta = orchestrator.context.metadata
-                        _action_hist = _ep_meta.get("_action_history", [])
-                        if _action_hist and not _ep_meta.get("_episode_hint"):
-                            _saved = save_episode_from_session(
-                                user_input=user_input,
-                                action_history=_action_hist,
-                                metadata=_ep_meta,
-                                session_id=session_id,
-                            )
-                            if _saved:
-                                log.info("session %s: episode saved for '%s'",
-                                         session_id[:8], user_input[:40])
-                    except Exception as _ep_err:
-                        log.debug("episode save skipped: %s", _ep_err)
-
                     if hasattr(orchestrator, 'state'):
                         code_files = orchestrator.context.artifacts.get("code_files", [])
                         if code_files and code_files != orchestrator.state.code_files:
@@ -1954,13 +1526,6 @@ def create_app(config: EduceConfig | None = None) -> Any:
                         if expert_name:
                             await websocket.send_json({"type": "expert", "content": expert_name})
                         await websocket.send_json({"type": "status", "content": "idle"})
-                        # Push contextual placeholder hint
-                        try:
-                            _ph = _compute_placeholder(orchestrator, session_id)
-                            if _ph:
-                                await websocket.send_json({"type": "placeholder_hint", "text": _ph})
-                        except Exception:
-                            pass
 
                 # Cancel-previous: 新消息取消正在进行的旧任务
                 lock = session_locks.setdefault(session_id, asyncio.Lock())

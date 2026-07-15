@@ -1,109 +1,12 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { Check, AlertCircle, Package, ExternalLink, ChevronDown, ChevronUp, FileText, Download, Terminal } from "lucide-react";
+import { Check, AlertCircle, Package, ExternalLink, ChevronDown, ChevronUp, FileText, Download } from "lucide-react";
 import { marked } from "marked";
-import { MaturationNote } from "./maturation-note";
 import { cn } from "@/lib/utils";
 import type { AppEvent, ToolStream } from "@/lib/state";
 import { ToolStreamCard } from "./tool-stream-card";
-import { DejaVuBanner } from "./deja-vu-banner";
-import { InsightPill } from "./insight-pill";
-import { UnfoldPlan, type PlanStep } from "./unfold-plan";
-import { BuildProgress } from "./build-progress";
-import { classifyContent } from "@/lib/content-classifier";
 import { API_HOST } from "@/lib/ws";
-
-/** Stream cursor with stall detection — goes from "writing" to "stalled" after 3s idle */
-function StreamCursor() {
-  const [stalled, setStalled] = useState(false);
-  const lastRender = useRef(Date.now());
-
-  useEffect(() => {
-    lastRender.current = Date.now();
-    setStalled(false);
-    const timer = setInterval(() => {
-      if (Date.now() - lastRender.current > 3000) {
-        setStalled(true);
-      }
-    }, 1000);
-    return () => clearInterval(timer);
-  });
-
-  return <span className={`stream-cursor${stalled ? " stalled" : ""}`} />;
-}
-
-function WelcomeState({ ambientProject }: { ambientProject?: { name: string; hasGit?: boolean } }) {
-  const [pulse, setPulse] = useState<{ patterns: string[]; sessionCount: number; confidence: number } | null>(null);
-
-  useEffect(() => {
-    fetch(`http://${API_HOST}/api/pulse`)
-      .then(r => r.json())
-      .then(d => { if (d.patterns?.length > 0) setPulse(d); })
-      .catch(() => {});
-  }, []);
-
-  const prompts = pulse?.patterns?.length
-    ? pulse.patterns
-    : ["查下这台机器的系统信息", "分析当前 git 仓库概况", "帮我写一个 hello world"];
-
-
-  return (
-    <div className="flex flex-col items-center justify-center py-20 select-none" style={{ position: "relative", overflow: "hidden" }}>
-      {/* Ambient orbs — living gradient backdrop */}
-      <div className="welcome-orb welcome-orb-1" aria-hidden="true" />
-      <div className="welcome-orb welcome-orb-2" aria-hidden="true" />
-
-      <div className="welcome-title welcome-stagger welcome-stagger-1 mb-2" style={{ position: "relative" }}>
-        Educe
-      </div>
-      <p className="welcome-stagger welcome-stagger-2 mb-1" style={{ position: "relative", fontSize: 13, color: "var(--text-2)", letterSpacing: "0.03em" }}>
-        {pulse && pulse.sessionCount >= 10
-          ? "越用越快。试试看。"
-          : "给我一个任务，我会记住怎么做。"}
-      </p>
-      <p className="welcome-stagger welcome-stagger-2 mb-10" style={{ position: "relative", fontSize: 11, color: "var(--text-3)", fontFamily: "'Geist Mono', monospace" }}>
-        {ambientProject
-          ? `${ambientProject.name}/ · ${ambientProject.hasGit ? "git repo" : "local"}`
-          : "重复的事会越来越快"}
-      </p>
-      <MaturationNote />
-      <div className="flex flex-wrap gap-2.5 justify-center welcome-stagger welcome-stagger-3" style={{ maxWidth: 480, position: "relative" }}>
-        {prompts.map((prompt, idx) => (
-          <button
-            key={prompt}
-            className="px-4 py-2.5 rounded-xl text-[12px] font-medium transition-all hover:scale-[1.03] hover:border-[var(--accent)]"
-            style={{
-              background: "rgba(30,30,36,0.8)",
-              color: "var(--text-1)",
-              border: pulse ? "1px solid rgba(34,211,238,0.25)" : "1px solid var(--border-2)",
-              backdropFilter: "blur(12px)",
-              boxShadow: "0 2px 8px rgba(0,0,0,0.3)",
-              transition: "all 0.25s cubic-bezier(0.16, 1, 0.3, 1)",
-            }}
-            onClick={() => {
-              const input = document.querySelector("textarea") as HTMLTextAreaElement;
-              if (input) {
-                const nativeInputValueSetter = Object.getOwnPropertyDescriptor(
-                  window.HTMLTextAreaElement.prototype, "value"
-                )?.set;
-                nativeInputValueSetter?.call(input, prompt);
-                input.dispatchEvent(new Event("input", { bubbles: true }));
-                input.focus();
-                // Auto-submit: simulate Enter keypress
-                setTimeout(() => {
-                  input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
-                }, 50);
-              }
-            }}
-          >
-            {prompt}
-          </button>
-        ))}
-      </div>
-    </div>
-  );
-}
 
 interface ActivityFeedProps {
   events: AppEvent[];
@@ -111,21 +14,9 @@ interface ActivityFeedProps {
   onEventClick: (event: AppEvent, idx: number) => void;
   toolStreams: Record<string, ToolStream>;
   isThinking: boolean;
-  isBuilding?: boolean;
-  streamCode?: string;
   onCancelTool?: (id: string) => void;
   sessionId: string;
   codeFiles: string[];
-  activeEpisode?: { actionCount: number; baselineLlmCalls: number; verifiedCount: number; prefill: boolean } | null;
-  lastSavings?: { wallMs: number; rounds: number; episodeBaseline: number; episodeUsed: boolean } | null;
-  thinkingElapsed?: number;
-  dejaVu?: { similarity: number; bestActions: number; timesSeen: number; confidence: string; approach: string; lastSeenAgo: number; skeleton?: { actions: { type: string; params: string }[]; outputSample: string } | null } | null;
-  adaptationLog?: { narrative: string; hadEpisode: boolean; staleEscaped: boolean; rounds: number } | null;
-  intentStages?: string[];
-  serendipityInsight?: { insight: string; offer: string | null; severity: string } | null;
-  unfoldPlan?: { interpretation: string; steps: { id: string; title: string; status: string; estimate?: string; output?: string }[]; planStatus: string } | null;
-  onUnfoldExecute?: () => void;
-  onSendMessage?: (text: string) => void;
 }
 
 function formatTs(ts: number): string {
@@ -169,7 +60,7 @@ function CodeBlock({ fileUrl }: { fileUrl: string }) {
 function UserBubble({ event }: { event: AppEvent }) {
   const text = event.content || event.text || "";
   return (
-    <div className="flex justify-end mb-4 animate-fade-in">
+    <div className="flex justify-end mb-4">
       <div className="user-msg">{text}</div>
     </div>
   );
@@ -181,55 +72,13 @@ function AiReplyBubble({ event, isExpanded, onToggle }: {
   isExpanded: boolean;
   onToggle: () => void;
 }) {
-  let content = event.content || "";
-  const renderHint = event.render_hint || "";
-
-  // Strip plan/challenge blocks and internal noise that may leak through
-  content = content
-    .replace(/<plan>[\s\S]*?<\/plan>/gi, "")
-    .replace(/<challenge>[\s\S]*?<\/challenge>/gi, "")
-    .replace(/<action[\s\S]*?<\/action>/gi, "")
-    .replace(/<verified_solution>[\s\S]*?<\/verified_solution>/gi, "")
-    .replace(/<episode_complete>[\s\S]*?<\/episode_complete>/gi, "")
-    .replace(/^步骤\s*\d+\/\d+:\s*goal:[\s\S]*?status:\s*\w+\s*/gm, "")
-    .trim();
-
-  // Filter out internal system messages that shouldn't be shown as AI replies
-  if (/^(应用已有知识|任务类型|开始生成|构建完成|验证通过|步骤计划)/i.test(content)) {
-    return null;
-  }
-
-  // If after stripping there's nothing left, don't render
-  if (!content) return null;
-
-  // Rich card rendering for structured responses (explicit hint or auto-detected)
-  const enriched = renderHint ? null : classifyContent(content);
-  if (renderHint === "system_info" || renderHint === "git_stats" || (enriched && enriched.type === "kv")) {
-    const cardContent = enriched?.type === "kv" ? enriched : null;
-    return (
-      <div className="mb-4 animate-fade-in">
-        <div className="ai-reply">
-          <div className="w-6 h-6 rounded-full shrink-0 flex items-center justify-center" style={{ background: "var(--accent-dim)", marginTop: 2 }}>
-            <span style={{ fontSize: 11, color: "var(--accent)", fontWeight: 600 }}>E</span>
-          </div>
-          <div style={{ flex: 1, minWidth: 0 }}>
-            {cardContent ? (
-              <RichCard content={content} hint="auto" title={cardContent.title} pairs={cardContent.pairs} />
-            ) : (
-              <RichCard content={content} hint={renderHint} />
-            )}
-          </div>
-        </div>
-      </div>
-    );
-  }
-
+  const content = event.content || "";
   const lines = content.split("\n");
   const isLong = lines.length > 8 || content.length > 500;
   const showFull = isExpanded || !isLong;
 
   return (
-    <div className="mb-4 animate-fade-in">
+    <div className="mb-4">
       <div className="ai-reply">
         <div className="w-6 h-6 rounded-full shrink-0 flex items-center justify-center cursor-pointer" onClick={isLong ? onToggle : undefined} style={{ background: "var(--accent-dim)", marginTop: 2 }}>
           <span style={{ fontSize: 11, color: "var(--accent)", fontWeight: 600 }}>E</span>
@@ -294,11 +143,6 @@ function ActionLine({ event, isExpanded, onToggle }: {
           {event.summary || event.command || event.label || "done"}
           {event.elapsed_ms != null && event.elapsed_ms > 0 && ` (${event.elapsed_ms}ms)`}
         </span>
-        {event.from_episode && (
-          <span style={{ fontSize: 9, color: "#22d3ee", background: "rgba(34,211,238,0.1)", padding: "1px 5px", borderRadius: 4, fontWeight: 500, flexShrink: 0 }}>
-            exp
-          </span>
-        )}
         <span className="ml-auto shrink-0" style={{ fontSize: 10, color: "var(--text-3)" }}>{formatTs(event.ts)}</span>
       </div>
       {isExpanded && (
@@ -433,11 +277,6 @@ function BuildLine({ event, isExpanded, onToggle, sessionId, codeFiles }: {
         <span style={{ fontSize: 12, color: "var(--pass)" }}>
           Build complete{event.files ? ` (${event.files} files)` : ""}
         </span>
-        {event.tagline && (
-          <span style={{ fontSize: 11, color: "var(--text-2)", fontStyle: "italic", marginLeft: 8 }}>
-            {event.tagline}
-          </span>
-        )}
         <span className="ml-auto shrink-0" style={{ fontSize: 10, color: "var(--text-3)" }}>{formatTs(event.ts)}</span>
       </div>
       {isExpanded && file && (
@@ -469,139 +308,19 @@ function BuildLine({ event, isExpanded, onToggle, sessionId, codeFiles }: {
 }
 
 /** Thinking indicator */
-function ThinkingIndicator({ activeEpisode, elapsed, intentStages }: {
-  activeEpisode?: ActivityFeedProps["activeEpisode"];
-  elapsed?: number;
-  intentStages?: string[];
-} = {}) {
-  const isRecalling = !!activeEpisode;
-  const hasStages = intentStages && intentStages.length > 0;
-
+function ThinkingIndicator() {
   return (
-    <div className="mb-4 animate-fade-in">
+    <div className="mb-4">
       <div className="ai-reply">
-        <div className="w-6 h-6 rounded-full shrink-0 flex items-center justify-center" style={{
-          background: isRecalling ? "rgba(34,211,238,0.15)" : "var(--accent-dim)",
-          marginTop: 2,
-          boxShadow: isRecalling ? "0 0 12px rgba(34,211,238,0.2)" : "none",
-          transition: "all 0.3s",
-        }}>
-          <span style={{ fontSize: 11, color: isRecalling ? "#22d3ee" : "var(--accent)", fontWeight: 600 }}>E</span>
+        <div className="w-6 h-6 rounded-full shrink-0 flex items-center justify-center" style={{ background: "var(--accent-dim)", marginTop: 2 }}>
+          <span style={{ fontSize: 11, color: "var(--accent)", fontWeight: 600 }}>E</span>
         </div>
-        <div className="py-1" style={{ minWidth: 0 }}>
-          {isRecalling && !hasStages ? (
-            <div className="flex items-center gap-2">
-              <span style={{ fontSize: 12, color: "#22d3ee", fontWeight: 500 }}>
-                经验匹配 · 加速执行中
-              </span>
-              {elapsed && elapsed > 1 && (
-                <span style={{ fontSize: 11, color: "var(--text-3)" }}>{elapsed}s</span>
-              )}
-            </div>
-          ) : hasStages ? (
-            <div className="flex flex-col gap-0.5">
-              {intentStages!.map((stage, i) => (
-                <span
-                  key={i}
-                  className="animate-fade-in"
-                  style={{
-                    fontSize: 11,
-                    fontFamily: "'Geist Mono', monospace",
-                    color: i === intentStages!.length - 1 ? "var(--text-2)" : "var(--text-3)",
-                    opacity: i === intentStages!.length - 1 ? 0.9 : 0.5,
-                    animationDelay: `${i * 100}ms`,
-                    animationFillMode: "both",
-                  }}
-                >
-                  {stage}{i === intentStages!.length - 1 && <span className="animate-pulse"> _</span>}
-                </span>
-              ))}
-            </div>
-          ) : (
-            <div className="flex items-center gap-2">
-              <div className="thinking-dots">
-                <span />
-                <span />
-                <span />
-              </div>
-              {elapsed && elapsed > 2 && (
-                <span style={{ fontSize: 11, color: "var(--text-3)" }}>{elapsed}s</span>
-              )}
-            </div>
-          )}
-        </div>
-      </div>
-    </div>
-  );
-}
-
-/** Rich card — renders structured AI responses as dashboard-style widgets */
-function RichCard({ content, hint, title: propsTitle, pairs: propsPairs }: {
-  content: string; hint: string;
-  title?: string; pairs?: { key: string; value: string }[];
-}) {
-  let pairs = propsPairs || [];
-  if (!propsPairs) {
-    const lines = content.split("\n").filter(l => l.trim());
-    for (const line of lines) {
-      const match = line.match(/^[-•*]\s*\*?\*?(.+?)\*?\*?\s*[：:]\s*(.+)/) ||
-                    line.match(/^(.+?)[：:]\s+(.+)/);
-      if (match) {
-        pairs.push({ key: match[1].replace(/\*+/g, "").trim(), value: match[2].trim() });
-      }
-    }
-  }
-
-  const title = propsTitle || (hint === "system_info" ? "System Report" : hint === "git_stats" ? "Git Report" : "Report");
-  const iconColor = hint === "system_info" ? "#22d3ee" : hint === "git_stats" ? "#34d399" : "var(--accent)";
-
-  return (
-    <div className="rounded-xl overflow-hidden animate-fade-in" style={{
-      background: "linear-gradient(145deg, var(--surface-1) 0%, var(--surface-0) 100%)",
-      border: "1px solid var(--border-1)",
-      boxShadow: "0 8px 32px rgba(0,0,0,0.4), inset 0 1px 0 rgba(255,255,255,0.04)",
-    }}>
-      <div className="px-4 py-3 flex items-center gap-2" style={{ borderBottom: "1px solid var(--border-0)" }}>
-        <span style={{ width: 8, height: 8, borderRadius: "50%", background: iconColor, boxShadow: `0 0 8px ${iconColor}40` }} />
-        <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-0)", letterSpacing: "0.02em" }}>{title}</span>
-        <span style={{ marginLeft: "auto", fontSize: 10, color: "var(--text-3)", fontFamily: "'Geist Mono', monospace" }}>
-          {pairs.length} fields
-        </span>
-      </div>
-      <div className="px-4 py-3 grid gap-1.5" style={{ gridTemplateColumns: pairs.length > 4 ? "1fr 1fr" : "1fr" }}>
-        {pairs.length > 0 ? pairs.map((p, i) => (
-          <div key={i} className="flex items-baseline gap-2 py-1 px-2 rounded-md" style={{ background: i % 2 === 0 ? "transparent" : "rgba(255,255,255,0.02)" }}>
-            <span style={{ fontSize: 11, color: "var(--text-3)", minWidth: 70, flexShrink: 0, fontWeight: 500 }}>{p.key}</span>
-            <span style={{ fontSize: 13, color: "var(--text-0)", fontFamily: "'Geist Mono', monospace" }}>{p.value}</span>
-          </div>
-        )) : (
-          <div className="md" style={{ fontSize: 13 }} dangerouslySetInnerHTML={{ __html: marked.parse(content) as string }} />
-        )}
-      </div>
-    </div>
-  );
-}
-
-/** Skeleton preview — instant structured card from episode memory */
-function SkeletonPreview({ skeleton }: { skeleton: { actions: { type: string; params: string }[]; outputSample: string } }) {
-  return (
-    <div className="mb-3 animate-fade-in" style={{ padding: "0 12px" }}>
-      {skeleton.actions.map((action, i) => (
-        <div key={i} className="mb-2 rounded-lg overflow-hidden"
-          style={{ border: "1px solid rgba(34,211,238,0.15)", background: "var(--surface-0)" }}>
-          <div className="flex items-center gap-2 px-3 py-1.5"
-            style={{ background: "var(--surface-1)", borderBottom: "1px solid var(--border-0)" }}>
-            <Terminal size={12} style={{ color: "#22d3ee" }} />
-            <span style={{ fontSize: 11, color: "var(--text-2)", fontFamily: "'Geist Mono', monospace" }}>
-              {action.params.length > 50 ? action.params.slice(0, 47) + "..." : action.params}
-            </span>
-          </div>
-          <div className="px-3 py-2">
-            <div className="skeleton-shimmer" style={{ height: 10, width: "65%", borderRadius: 3, marginBottom: 4 }} />
-            <div className="skeleton-shimmer" style={{ height: 10, width: "40%", borderRadius: 3 }} />
+        <div className="flex items-center gap-2 py-1">
+          <div className="thinking-dots">
+            <span /><span /><span />
           </div>
         </div>
-      ))}
+      </div>
     </div>
   );
 }
@@ -813,36 +532,12 @@ export function ActivityFeed({
   onEventClick,
   toolStreams,
   isThinking,
-  isBuilding,
-  streamCode,
   onCancelTool,
   sessionId,
   codeFiles,
-  activeEpisode,
-  lastSavings,
-  thinkingElapsed,
-  dejaVu,
-  adaptationLog,
-  intentStages,
-  serendipityInsight,
-  unfoldPlan,
-  onUnfoldExecute,
-  onSendMessage,
 }: ActivityFeedProps) {
   const bottomRef = useRef<HTMLDivElement>(null);
   const [actionGroupExpanded, setActionGroupExpanded] = useState<Record<number, boolean>>({});
-  const [welcomeVisible, setWelcomeVisible] = useState(true);
-  const [welcomeLeaving, setWelcomeLeaving] = useState(false);
-
-  // Graceful welcome → conversation transition
-  // Only exit welcome when user actually interacts (not on ambient events like zero_state)
-  const hasUserActivity = events.some(e => e.type === "user_input") || isThinking;
-  useEffect(() => {
-    if (hasUserActivity && welcomeVisible && !welcomeLeaving) {
-      setWelcomeLeaving(true);
-      setTimeout(() => setWelcomeVisible(false), 400);
-    }
-  }, [hasUserActivity, welcomeVisible, welcomeLeaving]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -851,15 +546,12 @@ export function ActivityFeed({
   const activeStreams = Object.values(toolStreams).filter(ts => ts.status === "running");
 
   // Group consecutive action_detail and transcript events
-  // Also treat internal pipeline messages as action signals (not user-facing replies)
+  // Also treat short "✓ action_name" ai_replies as action signals (not real replies)
   const isActionSignal = (e: AppEvent) =>
     e.type === "action_detail" ||
     e.type === "action_result" ||
     (e.type === "transcript" && /^[✅❌✓✗]/.test((e.content || "").trim())) ||
-    (e.type === "transcript" && /^(步骤|计划执行|📋|任务类型|开始生成|写入\s|验证通过|构建完成|应用已有知识|Building|Generating)/i.test((e.content || "").trim())) ||
-    (e.type === "ai_reply" && e.content && /^✓?\s*\w+$/.test(e.content.trim()) && e.content.length < 30) ||
-    (e.type === "ai_reply" && e.content && /^步骤\s*\d+\/\d+/.test(e.content.trim())) ||
-    (e.type === "ai_reply" && e.content && /^(任务类型|开始生成|验证通过|构建完成)/i.test(e.content.trim()));
+    (e.type === "ai_reply" && e.content && /^✓?\s*\w+$/.test(e.content.trim()) && e.content.length < 30);
 
   const renderItems: { type: "event" | "action_group"; events: AppEvent[]; startIdx: number }[] = [];
   let i = 0;
@@ -898,16 +590,6 @@ export function ActivityFeed({
   return (
     <div className="flex-1 overflow-y-auto" style={{ background: "var(--bg)" }}>
       <div style={{ maxWidth: 960, margin: "0 auto", padding: "32px 40px 16px" }}>
-        {welcomeVisible && (
-          <div className={welcomeLeaving ? "welcome-exit" : ""}>
-            <WelcomeState ambientProject={
-              (() => {
-                const zs = events.find(e => e.type === "zero_state");
-                return zs ? { name: zs.project_name || (zs.cwd || "").split("/").pop() || "", hasGit: zs.has_git } : undefined;
-              })()
-            } />
-          </div>
-        )}
         {renderItems.map((item) => {
           if (item.type === "action_group") {
             return (
@@ -931,19 +613,7 @@ export function ActivityFeed({
             case "ai_reply":
               return <AiReplyBubble key={idx} event={event} isExpanded={expanded} onToggle={toggle} />;
             case "ai_reply_streaming":
-              return (
-                <div key={idx} className="mb-4 animate-fade-in">
-                  <div className="ai-reply">
-                    <div className="w-6 h-6 rounded-full shrink-0 flex items-center justify-center" style={{ background: "var(--accent-dim)", marginTop: 2 }}>
-                      <span style={{ fontSize: 11, color: "var(--accent)", fontWeight: 600 }}>E</span>
-                    </div>
-                    <div className="ai-reply-content" style={{ flex: 1, minWidth: 0 }}>
-                      <div className="md" dangerouslySetInnerHTML={{ __html: marked.parse(event.content || "") as string }} />
-                      <StreamCursor />
-                    </div>
-                  </div>
-                </div>
-              );
+              return <ThinkingIndicator key={idx} />;
             case "action_detail":
               // Single action (not grouped)
               return <ActionLine key={idx} event={event} isExpanded={expanded} onToggle={toggle} />;
@@ -958,8 +628,6 @@ export function ActivityFeed({
             case "memory_conflict":
               return <ConflictCard key={idx} event={event} />;
             case "zero_state":
-              // Suppress when orbs welcome is visible or when there's already user activity
-              if (welcomeVisible || events.some(e => e.type === "user_input")) return null;
               return <WelcomeCard key={idx} event={event} />;
             case "action_confirm_request":
               return (
@@ -974,23 +642,8 @@ export function ActivityFeed({
                   ✓ {event.decision === "confirm" ? "已确认执行" : "已跳过"}
                 </div>
               );
-            case "transcript": {
-              const tc = (event.content || "").trim();
-              // Filter out internal pipeline noise — these are not user-facing replies
-              const isInternalNoise =
-                /^(任务类型|开始生成|写入\s|验证通过|构建完成|Building|Generating|Verifying|Task type|应用已有知识)/i.test(tc) ||
-                /^(✅|❌|✓|✗)\s*(shell|read|write|build)/i.test(tc) ||
-                tc.length < 5;
-              if (isInternalNoise) {
-                // Render as a quiet action-like line, not a full AI bubble
-                return (
-                  <div key={idx} className="mb-1 px-3 py-0.5" style={{ fontSize: 11, color: "var(--text-3)", fontFamily: "'Geist Mono', monospace" }}>
-                    {tc.length > 60 ? tc.slice(0, 57) + "..." : tc}
-                  </div>
-                );
-              }
-              return <AiReplyBubble key={idx} event={{...event, content: tc}} isExpanded={expanded} onToggle={toggle} />;
-            }
+            case "transcript":
+              return <AiReplyBubble key={idx} event={{...event, content: event.content || ""}} isExpanded={expanded} onToggle={toggle} />;
             default:
               return null;
           }
@@ -1003,118 +656,9 @@ export function ActivityFeed({
           </div>
         ))}
 
-        {/* ═══ Signal Layer — silence-first: only speak when truly worth it ═══ */}
-        {(() => {
-          // Signal priority arbiter with SILENCE DISCIPLINE
-          // Core principle: every signal must pass a "worth interrupting?" check
-          const hasBlocking = !!unfoldPlan;
-
-          // DejaVu: only show for EXACT matches with high confidence (>= 0.7) AND seen 2+ times
-          // A single low-confidence match is not worth the user's attention
-          const dejaVuWorthShowing = dejaVu && isThinking && activeStreams.length === 0
-            && dejaVu.confidence === "exact" && dejaVu.timesSeen >= 2;
-
-          // Insight: already gated by confidence >= 0.75 in backend; front-end adds no extra noise
-          const insightWorthShowing = serendipityInsight && !isThinking;
-
-          // Savings: only show when savings are meaningful (saved >= 3 steps)
-          const savingsWorthShowing = lastSavings && lastSavings.episodeUsed
-            && (lastSavings.episodeBaseline - lastSavings.rounds) >= 3;
-
-          // Adaptation: only show staleness events (environment changed) — normal crystallization is silent
-          const adaptationWorthShowing = adaptationLog && !isThinking && adaptationLog.staleEscaped;
-
-          return (
-            <>
-              {/* Blocking: Unfold Plan (always — it's the user's request being served) */}
-              {unfoldPlan && (
-                <UnfoldPlan
-                  interpretation={unfoldPlan.interpretation}
-                  steps={unfoldPlan.steps as PlanStep[]}
-                  planStatus={unfoldPlan.planStatus as any}
-                  onExecute={onUnfoldExecute}
-                />
-              )}
-
-              {/* Notification: max 1, only when genuinely worth it */}
-              {!hasBlocking && dejaVuWorthShowing && (
-                dejaVu!.skeleton
-                  ? <SkeletonPreview skeleton={dejaVu!.skeleton!} />
-                  : <DejaVuBanner
-                      similarity={dejaVu!.similarity}
-                      bestActions={dejaVu!.bestActions}
-                      timesSeen={dejaVu!.timesSeen}
-                      confidence={dejaVu!.confidence as "exact" | "similar" | "related"}
-                      approach={dejaVu!.approach}
-                      lastSeenAgo={dejaVu!.lastSeenAgo}
-                    />
-              )}
-              {!hasBlocking && !dejaVuWorthShowing && insightWorthShowing && (
-                <InsightPill
-                  insight={serendipityInsight!.insight}
-                  offer={serendipityInsight!.offer}
-                  severity={serendipityInsight!.severity}
-                  onAcceptOffer={(offer) => onSendMessage?.(offer)}
-                  onDismiss={() => {}}
-                />
-              )}
-
-              {/* Ambient: whisper-quiet, only when remarkable */}
-              {!hasBlocking && !dejaVuWorthShowing && !insightWorthShowing && (
-                <>
-                  {savingsWorthShowing && (
-                    <div className="mb-2 animate-fade-in" style={{ padding: "0 12px" }}>
-                      <div className="flex items-center gap-2 px-3 py-1.5 rounded-md" style={{
-                        background: "rgba(52,211,153,0.04)",
-                        fontSize: 11, color: "#34d399",
-                      }}>
-                        <span style={{ width: 5, height: 5, borderRadius: "50%", background: "#34d399", opacity: 0.6, flexShrink: 0 }} />
-                        {lastSavings!.rounds}步完成 · 省了{Math.max(0, lastSavings!.episodeBaseline - lastSavings!.rounds)}步
-                      </div>
-                    </div>
-                  )}
-                  {adaptationWorthShowing && (
-                    <div className="mb-2 animate-fade-in" style={{ padding: "0 12px" }}>
-                      <div className="flex items-center gap-2 px-3 py-1.5 rounded-md" style={{
-                        fontSize: 11, color: "var(--fail)",
-                        background: "var(--fail-dim)",
-                      }}>
-                        <span style={{ width: 4, height: 4, borderRadius: "50%", background: "var(--fail)", flexShrink: 0 }} />
-                        环境变化 · {adaptationLog!.narrative}
-                      </div>
-                    </div>
-                  )}
-                </>
-              )}
-            </>
-          );
-        })()}
-
-        {/* Build Progress — replaces internal noise during code generation */}
-        {isBuilding && (
-          <BuildProgress
-            active={true}
-            code={streamCode}
-            fileName={codeFiles[0]?.split("/").pop()}
-            sessionId={sessionId}
-          />
-        )}
-        {!isBuilding && codeFiles.length > 0 && events.some(e => e.type === "build_complete") && (
-          <BuildProgress
-            active={false}
-            code={streamCode}
-            fileName={codeFiles[0]?.split("/").pop()}
-            sessionId={sessionId}
-            onOpenResult={() => {
-              const file = codeFiles[0];
-              if (file) window.open(`http://${window.location.hostname}:7860/preview/${sessionId.slice(0,16)}/index.html`, '_blank');
-            }}
-          />
-        )}
-
-        {/* Thinking (when no streaming event, and not building) */}
-        {isThinking && !isBuilding && !events.some(e => e.type === "ai_reply_streaming") && (
-          <ThinkingIndicator activeEpisode={activeEpisode} elapsed={thinkingElapsed} intentStages={intentStages} />
+        {/* Thinking (when no streaming event) */}
+        {isThinking && !events.some(e => e.type === "ai_reply_streaming") && (
+          <ThinkingIndicator />
         )}
 
         <div ref={bottomRef} />

@@ -1,12 +1,11 @@
 """
-Educe Orchestrator v2
+DeepForge Orchestrator v2
 3-Agent架构：Builder + Tester + Planner
 Orchestrator做路由和循环控制，不是Agent
 """
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import re
 import uuid
@@ -291,16 +290,10 @@ class Orchestrator(ActionExecutorMixin, BuildMixin, DecisionMixin, EvolutionMixi
         self.context.user_request = user_input
         _sid = self.context.metadata.get("session_id", "")
 
-        # 确保 shell 执行的 cwd 默认为项目根
+        # 确保 shell 执行的 cwd 默认为项目根（启动时的工作目录）
         if not self.context.metadata.get("_project_context_path"):
             import os
-            # Infer project root from package location (more reliable than os.getcwd())
-            _cwd = os.getcwd()
-            _pkg_root = str(Path(__file__).parent.parent.parent)
-            # If cwd is clearly wrong (/ or /tmp or doesn't contain educe/), use package root
-            if _cwd in ("/", "/tmp") or not Path(_cwd).joinpath("educe").is_dir():
-                _cwd = _pkg_root
-            self.context.metadata["_project_context_path"] = _cwd
+            self.context.metadata["_project_context_path"] = os.getcwd()
 
         log_activity(_sid, "user_input", input=user_input[:200],
                      has_file=bool(file_content))
@@ -454,34 +447,6 @@ class Orchestrator(ActionExecutorMixin, BuildMixin, DecisionMixin, EvolutionMixi
         from educe.core.action_loop_v3 import action_loop_v3
         from educe.core.system_prompt import build_system_prompt
 
-        def _intent(stage: str):
-            """Emit cognitive narration stage to frontend."""
-            import json as _j
-            try:
-                self._notify(Message(type=MessageType.SYSTEM, sender="system", receiver="user",
-                    content="__TOOL_EVENT__" + _j.dumps({"type": "intent_stream", "stage": stage})))
-            except Exception:
-                pass
-
-        # ═══ Instant Router: zero-LLM fast path for known patterns ═══
-        from educe.core.instant_router import match_instant, execute_instant
-        route = match_instant(user_input)
-        if route:
-            _intent("Instant recall...")
-            try:
-                result_text = await execute_instant(route)
-                if result_text:
-                    self._notify_chunk("assistant", result_text)
-                    self.conversation.add_assistant(result_text)
-                    if hasattr(self, 'state'):
-                        self.state.add_ai_reply(result_text)
-                    self._slog("lifecycle", "instant_route",
-                               summary=f"instant: {route.description}",
-                               data={"route": route.description, "input": user_input[:60]})
-                    return self.context
-            except Exception as e:
-                log.debug("instant_router failed, falling through: %s", e)
-
         client = self._get_client()
         if not client:
             msg = Message(type=MessageType.RESULT, sender="assistant",
@@ -490,46 +455,9 @@ class Orchestrator(ActionExecutorMixin, BuildMixin, DecisionMixin, EvolutionMixi
             self._notify(msg)
             return self.context
 
-        # ═══ Episode Recognition: check if we've seen this before ═══
-        if not self.context.metadata.get("_episode_hint"):
-            try:
-                from educe.core.deja_vu import recognize as _dv_recognize
-                _dv = _dv_recognize(user_input, Path(".educe/episodes"))
-                if _dv and _dv.similarity > 0.5:
-                    import json as _json_dv
-                    _ep_file = self._find_best_episode(user_input)
-                    if _ep_file:
-                        ep = json.loads(_ep_file.read_text())
-                        self.context.metadata["_episode_hint"] = (
-                            f"<verified_solution>\n"
-                            + "\n".join(f"- {a['type']}: {a['params']}" for a in ep.get("actions", []))
-                            + "\n</verified_solution>"
-                        )
-                        self.context.metadata["_episode_action_budget"] = ep.get("action_count", 0)
-                        self.context.metadata["_episode_baseline_llm_calls"] = ep.get("llm_calls", 0)
-                        # Prefill: emit first action directly (skip LLM round 0)
-                        if ep.get("actions"):
-                            first_action = ep["actions"][0]
-                            self.context.metadata["_episode_prefill"] = (
-                                f'<action type="{first_action["type"]}">{first_action["params"]}</action>'
-                            )
-                        self.context.metadata["_episode_output_sample"] = ep.get("output_sample", "")
-                        self.context.metadata["_episode_response_frame"] = ep.get("response_frame", "")
-                        log.info("orchestrator | episode matched: sim=%.2f, actions=%d, has_frame=%s",
-                                 _dv.similarity, ep.get("action_count", 0), bool(ep.get("response_frame")))
-            except Exception as e:
-                log.debug("episode recognition skipped: %s", e)
-
-        # Commentary: personality-driven thinking hint (fills TTFT dead zone)
-        from educe.core.commentary import thinking_commentary
-        _has_ep = bool(self.context.metadata.get("_episode_hint", ""))
-        _commentary = thinking_commentary(user_input, has_episode=_has_ep)
-        _intent(_commentary)
-
         # L1 澄清
         clarification = self._l1_clarification_check(user_input)
         if clarification:
-            self._notify_chunk("assistant", clarification)
             msg = Message(type=MessageType.RESULT, sender="assistant",
                          receiver="user", content=clarification)
             self.context.add_message(msg)
@@ -546,7 +474,6 @@ class Orchestrator(ActionExecutorMixin, BuildMixin, DecisionMixin, EvolutionMixi
             seed = self.unified_store.get_seed_text("build", "general")
 
         knowledge_hints = []
-        _ctx_count = 0
         if not _bare_mode:
             try:
                 from educe.core.project_memory import ProjectMemoryStore
@@ -556,20 +483,11 @@ class Orchestrator(ActionExecutorMixin, BuildMixin, DecisionMixin, EvolutionMixi
                 _ctx = _assembler.assemble(user_input)
                 if _ctx:
                     knowledge_hints.append(_ctx)
-                    _ctx_count += 1
             except Exception:
                 pass
 
-        _intent(f"Assembling context ({_ctx_count} source{'s' if _ctx_count != 1 else ''})" if _ctx_count else "Preparing context...")
-
         # Episode hint injection — now passed via action_loop_v3's InjectionState
         # (no longer in knowledge_hints; see action_loop_v3 for the injection point)
-        _ep_hint = self.context.metadata.get("_episode_hint", "")
-        if _ep_hint:
-            _ep_actions = self.context.metadata.get("_episode_action_budget", 0)
-            _intent(f"Found verified solution ({_ep_actions} step{'s' if _ep_actions != 1 else ''}) — recalling")
-        else:
-            _intent("No prior experience — exploring")
 
         system = build_system_prompt(seed=seed, knowledge_hints=knowledge_hints or None)
 
@@ -582,16 +500,7 @@ class Orchestrator(ActionExecutorMixin, BuildMixin, DecisionMixin, EvolutionMixi
             if history_lines:
                 system += "\n\n## 对话历史\n" + "\n".join(history_lines)
 
-        # 活跃文件上下文：让模型知道"这个文件"指的是什么
-        _active_files = self.context.artifacts.get("code_files", [])
-        if _active_files:
-            _file_names = [f.split("/")[-1] for f in _active_files[-3:]]
-            system += f"\n\n## 当前活跃文件\n正在处理的文件: {', '.join(_file_names)}。用户说'这个文件'指的是这些。"
-
         file_context = self.context.metadata.get("uploaded_files_text", "")
-
-        _model_name = self.config.default_model.model.split("/")[-1][:20]
-        _intent(f"Calling model [{_model_name}]")
 
         # 调用 V3 loop
         result = await action_loop_v3(
@@ -655,19 +564,20 @@ class Orchestrator(ActionExecutorMixin, BuildMixin, DecisionMixin, EvolutionMixi
         if action.type == "clarify":
             return {"success": True, "output": action.params.strip(),
                     "_clarify": True}
+            result = await self._exec_memorize(action, _sid)
+            # memorize 成功后更新 session 记忆
+            if result.get("success") and "已记住" in result.get("output", ""):
+                session_memory = self.context.metadata.get("_session_memory")
+                if session_memory:
+                    session_memory.add(result["output"])
+            return result
 
         elif action.type == "build":
             self.context.metadata["expert_name"] = "编程专家"
             transcript.current_phase = "build"
+            transcript.add("analyze", "system", "任务类型: BUILD")
             await self._run_build(user_input)
-            # Build pipeline includes its own verification loop.
-            # When it returns, the task IS complete. Exit loop.
-            # This is not "framework judging build=terminal" — it's
-            # "build's contract guarantees completeness on return."
-            return {"success": True, "output": "构建完成", "_exit_loop": True}
-
-        elif action.type == "finish":
-            return {"success": True, "output": action.params or "done", "_exit_loop": True}
+            return {"success": True, "output": "构建完成"}
 
         elif action.type == "shell":
             return await self._exec_shell(action, _sid)
@@ -759,18 +669,15 @@ class Orchestrator(ActionExecutorMixin, BuildMixin, DecisionMixin, EvolutionMixi
         if decision == "cancel":
             self.context.metadata.pop("_pending_actions", None)
             self.context.metadata.pop("_pending_user_input", None)
-            self.context.metadata.pop("_pending_reply_text", None)
-            self.context.metadata.pop("_pending_confirm_display", None)
             self.conversation.add_assistant("好的，已取消。")
             if hasattr(self, 'state'):
                 self.state.add_ai_reply("好的，已取消。")
             return self.context
 
         elif decision == "revise":
+            # 用户补充了内容 → 清除 pending，用新的完整需求重新走 action loop
             self.context.metadata.pop("_pending_actions", None)
             self.context.metadata.pop("_pending_user_input", None)
-            self.context.metadata.pop("_pending_reply_text", None)
-            self.context.metadata.pop("_pending_confirm_display", None)
             # 把原始需求 + 补充内容合并重新处理
             revised_input = f"{original_input}。补充：{user_input}"
             # 重新走 transcript + action loop
@@ -782,10 +689,8 @@ class Orchestrator(ActionExecutorMixin, BuildMixin, DecisionMixin, EvolutionMixi
             return await self._action_loop(revised_input, transcript)
 
         else:
-            # confirm → 执行所有 pending actions（safe + irreversible，原子化 turn）
+            # confirm → 执行所有 pending actions
             self.context.metadata.pop("_pending_actions", None)
-            self.context.metadata.pop("_pending_confirm_display", None)
-            pending_reply = self.context.metadata.pop("_pending_reply_text", "")
             self.context.metadata.pop("_pending_user_input", None)
 
             transcript = self.context.metadata.get("_transcript")
@@ -808,6 +713,7 @@ class Orchestrator(ActionExecutorMixin, BuildMixin, DecisionMixin, EvolutionMixi
                 if hasattr(self, 'state'):
                     self.state.add_action_executed(
                         action.type, result.get("output", ""), result.get("success", False))
+                # 推送 action_detail 事件（与主循环一致）
                 _action_summary = self._build_action_summary(action, result)
                 if _action_summary:
                     import json as _json_cfm
@@ -825,6 +731,7 @@ class Orchestrator(ActionExecutorMixin, BuildMixin, DecisionMixin, EvolutionMixi
                             "retried": _action_summary.get("retried", False),
                         }, ensure_ascii=False))
                     self._notify(_cfm_evt)
+                # 非流式工具推送 action_result
                 if action.type in ("read_dir", "read_file", "read_lines", "search_in_file") and result.get("output"):
                     import json as _json_cfm_ar
                     _cfm_ar_evt = Message(type=MessageType.SYSTEM, sender="system", receiver="user",
@@ -837,6 +744,8 @@ class Orchestrator(ActionExecutorMixin, BuildMixin, DecisionMixin, EvolutionMixi
                             "success": result.get("success", False),
                         }, ensure_ascii=False))
                     self._notify(_cfm_ar_evt)
+                if result.get("output"):
+                    self.conversation.add_assistant(result["output"][:1000])
 
             for p in build_actions:
                 action = ParsedAction(type=p["type"], params=p["params"], name=p.get("name", ""))
@@ -848,14 +757,7 @@ class Orchestrator(ActionExecutorMixin, BuildMixin, DecisionMixin, EvolutionMixi
                 if hasattr(self, 'state'):
                     self.state.add_action_executed(
                         action.type, result.get("output", ""), result.get("success", False))
-
-            # Emit the model's reply text from the confirmed turn (previously lost)
-            if pending_reply:
-                for i in range(0, len(pending_reply), 20):
-                    self._notify_chunk("assistant", pending_reply[i:i+20])
-                if hasattr(self, 'state'):
-                    self.state.add_ai_reply(pending_reply)
-                self.conversation.add_assistant(pending_reply)
+                return self.context
 
             return self.context
 
@@ -1143,9 +1045,7 @@ class Orchestrator(ActionExecutorMixin, BuildMixin, DecisionMixin, EvolutionMixi
         except Exception as e:
             log.debug("composite skill match failed: %s", e)
             return ""
-
-    def _filter_relevant_skills(self, skills, user_input: str):
-        """根据 skill 自声明的 trigger_keywords 过滤相关性"""
+        """根据 skill 自声明的 trigger_keywords 过滤相关性（公理五：认知来自声明）"""
         lower = user_input.lower()
         relevant = []
         for skill in skills:
@@ -1180,33 +1080,6 @@ class Orchestrator(ActionExecutorMixin, BuildMixin, DecisionMixin, EvolutionMixi
                 )
 
         return None
-
-    def _find_best_episode(self, user_input: str) -> Path | None:
-        """Find the best matching episode file for the given input."""
-        ep_dir = Path(".educe/episodes")
-        if not ep_dir.exists():
-            return None
-        best_file = None
-        best_score = 0
-        input_tokens = set(user_input.lower().split())
-        for f in ep_dir.glob("episode_*.json"):
-            try:
-                ep = json.loads(f.read_text())
-                instr = ep.get("instruction", "")
-                instr_tokens = set(instr.lower().split())
-                if not instr_tokens:
-                    continue
-                common = input_tokens & instr_tokens
-                # Require at least 2 meaningful tokens in common (single-word overlap is noise)
-                if len(common) < 2 and not (len(input_tokens) == 1 and common == input_tokens):
-                    continue
-                overlap = len(common) / max(len(input_tokens | instr_tokens), 1)
-                if overlap > best_score:
-                    best_score = overlap
-                    best_file = f
-            except Exception:
-                continue
-        return best_file if best_score > 0.4 else None
 
     def _get_iteration_state(self, session_id: str):
         """获取当前 session 的 IterationState + StateLog"""
