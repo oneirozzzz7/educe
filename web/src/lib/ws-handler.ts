@@ -22,9 +22,16 @@ export function mapWsMessage(msg: any): Action | Action[] | null {
     }
   }
 
-  // ── request_complete（请求处理完毕的明确信号）──
+  // ── request_complete（请求处理完毕 + savings 数据）──
   if (type === "request_complete") {
-    return { type: "IDLE" };
+    return {
+      type: "REQUEST_COMPLETE",
+      wallMs: msg.wall_ms || 0,
+      rounds: msg.rounds || 0,
+      episodeBaseline: msg.episode_baseline || 0,
+      episodeVerified: msg.episode_verified || 0,
+      episodeUsed: msg.episode_used || false,
+    };
   }
 
   // ── debug_event（结构化日志实时推送）──
@@ -66,7 +73,7 @@ export function mapWsMessage(msg: any): Action | Action[] | null {
 
     // system 消息 → 追加为事件
     if (msg.msg_type === "system") {
-      const event: AppEvent = { type: "ai_reply", ts: Date.now() / 1000, content };
+      const event: AppEvent = { type: "ai_reply", ts: Date.now() / 1000, content, render_hint: msg.render_hint || "" };
       return { type: "APPEND_EVENT", event };
     }
     return null;
@@ -84,6 +91,58 @@ export function mapWsMessage(msg: any): Action | Action[] | null {
   }
   if (type === "tool_cancel") {
     return { type: "TOOL_CANCEL", id: msg.id };
+  }
+
+  // ── intent_stream (cognitive narration stages) ──
+  if (type === "intent_stream") {
+    return { type: "INTENT_STAGE", stage: msg.stage || "" };
+  }
+
+  // ── placeholder_hint (contextual input suggestion) ──
+  if (type === "placeholder_hint") {
+    return { type: "PLACEHOLDER_HINT", text: msg.text || "" };
+  }
+
+  // ── curiosity_prompt (system asks permission) ──
+  if (type === "curiosity_prompt") {
+    return { type: "CURIOSITY_PROMPT", instruction: msg.instruction || "", timesSeen: msg.times_seen || 0 };
+  }
+
+  // ── unfold_plan (visual execution plan for complex requests) ──
+  if (type === "unfold_plan") {
+    return {
+      type: "UNFOLD_PLAN",
+      interpretation: msg.interpretation || "",
+      steps: (msg.steps || []).map((s: any) => ({
+        id: s.id || "",
+        title: s.title || "",
+        status: s.status || "ready",
+        estimate: s.estimate || "",
+      })),
+      planStatus: msg.status || "ready",
+    };
+  }
+
+  // ── deja_vu (pre-execution task recognition) ──
+  if (type === "deja_vu") {
+    return {
+      type: "DEJA_VU",
+      similarity: msg.similarity || 0,
+      bestActions: msg.best_actions || 0,
+      timesSeen: msg.times_seen || 0,
+      confidence: msg.confidence || "related",
+      approach: msg.approach || "",
+      lastSeenAgo: msg.last_seen_ago || 0,
+      skeleton: msg.skeleton ? { actions: msg.skeleton.actions || [], outputSample: msg.skeleton.output_sample || "" } : null,
+    };
+  }
+
+  // ── episode_activated (system uses prior experience) ──
+  if (type === "episode_activated") {
+    return {
+      type: "EPISODE_ACTIVATED",
+      episode: msg.episode || null,
+    };
   }
 
   // ── evolution_propose/crystallize/reflex_bubble ──
@@ -129,6 +188,7 @@ export function mapWsMessage(msg: any): Action | Action[] | null {
         success: evt.success,
         elapsed_ms: evt.elapsed_ms,
         retried: evt.retried,
+        from_episode: evt.from_episode || false,
       };
       return { type: "APPEND_EVENT", event };
     }
@@ -175,16 +235,49 @@ export function mapWsMessage(msg: any): Action | Action[] | null {
     }
 
     if (evt.event === "run_result") {
+      const output: string = evt.output || "";
+      // Suppress node verification noise for browser-only code (always false positives)
+      const isFalsePositive = !evt.success && (
+        /ERR_REQUIRE_ESM|ERR_UNKNOWN_FILE_EXTENSION|Cannot use import|import\.meta/i.test(output) ||
+        /node:internal/i.test(output) ||
+        /ReferenceError.*(document|window|canvas|navigator|localStorage|requestAnimationFrame|alert|confirm)/i.test(output)
+      );
+      if (isFalsePositive) {
+        return null; // swallow — don't show to user
+      }
+      if (evt.success) {
+        return null; // "验证通过" is also noise — user sees the preview
+      }
       const event: AppEvent = {
         type: "transcript",
         ts: Date.now() / 1000,
-        content: evt.success ? `验证通过` : `验证失败: ${evt.output?.slice(0, 100) || ""}`,
+        content: `验证失败: ${output.slice(0, 100)}`,
         elapsed: 0,
       };
       return [
         { type: "APPEND_EVENT", event },
-        ...(evt.output ? [{ type: "STREAM_RUN_OUTPUT" as const, output: evt.output }] : []),
+        ...(output ? [{ type: "STREAM_RUN_OUTPUT" as const, output }] : []),
       ];
+    }
+
+    if (evt.event === "adaptation_log") {
+      return {
+        type: "ADAPTATION_LOG",
+        narrative: evt.narrative || "",
+        hadEpisode: evt.had_episode || false,
+        staleEscaped: evt.stale_escaped || false,
+        rounds: evt.rounds || 0,
+      };
+    }
+
+    if (evt.event === "serendipity_insight") {
+      return {
+        type: "SERENDIPITY_INSIGHT",
+        insight: evt.insight || "",
+        offer: evt.offer || null,
+        severity: evt.severity || "info",
+        confidence: evt.confidence || 0,
+      };
     }
 
     if (evt.event === "build_complete") {
@@ -193,6 +286,7 @@ export function mapWsMessage(msg: any): Action | Action[] | null {
         ts: Date.now() / 1000,
         files: evt.files || [],
         success: evt.success ?? true,
+        tagline: evt.tagline || "",
       };
       return [
         { type: "APPEND_EVENT", event },

@@ -14,14 +14,15 @@ import re
 import time
 from typing import Any
 
-from educe.core.conversation_truth import ConversationTruth, InjectionState
+from educe.core.conversation_truth import ConversationTruth, InjectionState, RecordKind
 from educe.core.plan_parser import parse_plan, _PLAN_RE
 
 log = logging.getLogger("educe.loop_v3")
 
-WALL_CLOCK_TIMEOUT = 120
+WALL_CLOCK_TIMEOUT = 600
 HARD_ROUND_CAP = 50
 CHALLENGE_COOLDOWN = 2
+STALENESS_THRESHOLD = 0.4  # keyword overlap below this → episode is stale
 
 
 _CHALLENGE_RE = re.compile(r'<challenge>[\s\S]*?</challenge>', re.IGNORECASE)
@@ -47,6 +48,42 @@ def _load_skill(name: str) -> str:
             lines.pop(0)
         return "\n".join(lines).strip()
     return ""
+
+
+# ═══ Episode staleness detection ═══
+
+def _check_episode_staleness(truth: ConversationTruth, orch: Any) -> bool:
+    """Check if the episode's expected output matches actual tool results.
+
+    Returns True if the episode appears stale (output doesn't match expectations).
+    When stale, the action budget should be released to allow exploration.
+    """
+    output_sample = orch.context.metadata.get("_episode_output_sample", "")
+    if not output_sample:
+        return False
+
+    # Gather actual tool outputs from truth
+    actual_outputs = ""
+    for rec in truth.records:
+        if rec.kind == RecordKind.TOOL_RESULT and rec.content:
+            actual_outputs += rec.content + "\n"
+
+    if not actual_outputs:
+        return False
+
+    # Simple keyword overlap check: extract significant tokens from the sample
+    # and verify at least 40% appear in actual output
+    sample_tokens = set(w.lower() for w in output_sample.split() if len(w) >= 4)
+    if not sample_tokens:
+        return False
+
+    hits = sum(1 for t in sample_tokens if t in actual_outputs.lower())
+    coverage = hits / len(sample_tokens)
+    if coverage < STALENESS_THRESHOLD:
+        log.info("loop_v3 | episode staleness: coverage=%.0f%% (%d/%d tokens)",
+                 coverage * 100, hits, len(sample_tokens))
+        return True
+    return False
 
 
 # ═══ Challenge 检测 ═══
@@ -137,6 +174,23 @@ async def action_loop_v3(
     # Episode prefill: pre-emit the episode's first action as an assistant turn
     # This bypasses the model's "decide what to do" step entirely for round 0
     _episode_prefill = orch.context.metadata.get("_episode_prefill", "")
+    _original_episode_hint = _episode_hint  # preserved for adaptation log (loop may clear it)
+
+    # Notify frontend that episode is active (enables "Recalling..." UX)
+    if _episode_hint:
+        import json as _json_ep
+        from educe.core.message import Message, MessageType
+        _ep_evt = {
+            "type": "episode_activated",
+            "episode": {
+                "action_count": orch.context.metadata.get("_episode_action_budget", 0),
+                "baseline_llm_calls": orch.context.metadata.get("_episode_baseline_llm_calls", 0),
+                "verified_count": orch.context.metadata.get("_episode_verified_count", 0),
+                "prefill": bool(_episode_prefill),
+            }
+        }
+        orch._notify(Message(type=MessageType.SYSTEM, sender="system", receiver="user",
+                             content="__TOOL_EVENT__" + _json_ep.dumps(_ep_evt, ensure_ascii=False)))
 
     # Plan 状态
     current_plan = None
@@ -144,6 +198,9 @@ async def action_loop_v3(
     start_time = time.monotonic()
     last_challenge_round = -999
     exit_reason = "no_action"  # 默认
+
+    # Tag for serendipity context-validity
+    orch.context.metadata["_last_request_input"] = user_input
 
     for round_idx in range(HARD_ROUND_CAP):
         truth.round_idx = round_idx
@@ -155,17 +212,38 @@ async def action_loop_v3(
             exit_reason = "timeout"
             break
 
+        # Soft convergence: after 90s or 12 rounds, force model to conclude
+        if (elapsed > 90 or round_idx >= 12) and round_idx > 0:
+            truth.state.situation = (
+                "[URGENT] You have been working for too long. "
+                "Summarize what you found so far and give the user a final answer NOW. "
+                "Do NOT run more commands. Output your conclusion immediately."
+            )
+
         # ── 更新注入 state ──
         truth.state.env = orch.session_env.render() if not orch.session_env.is_empty() else ""
 
+        # When Unfold Plan is active, inject concise-mode instruction
+        _unfold_active = orch.context.metadata.get("_unfold_active", False)
+        if _unfold_active:
+            truth.state.situation = (
+                "[CRITICAL INSTRUCTION] A visual execution plan card is already displayed to the user. "
+                "The user can see the steps. Your role now: execute actions silently and give ONLY the final result. "
+                "Do NOT explain what you're about to do. Do NOT repeat the plan. Do NOT analyze preliminarily. "
+                "Just run commands and output the conclusion in 1-3 sentences maximum."
+            )
+
         # Episode injection lifecycle:
         # Round 0: show full episode directive
-        # Round 1+: if model already acted (adopted), switch to completion nudge
+        # Mid-execution: keep showing full hint so model knows remaining steps
+        # All steps done: switch to completion nudge
         _episode_hint = orch.context.metadata.get("_episode_hint", "")
         if _episode_hint:
+            _ep_budget = orch.context.metadata.get("_episode_action_budget", 0)
+            _ep_executed = len(truth.action_history)
             if round_idx == 0:
                 truth.state.episode = _episode_hint
-            elif round_idx == 1 and truth.action_history:
+            elif _ep_budget > 0 and _ep_executed >= _ep_budget:
                 truth.state.episode = (
                     "<episode_complete>\n"
                     "The verified solution steps have been executed. You now have all needed data.\n"
@@ -173,7 +251,7 @@ async def action_loop_v3(
                     "</episode_complete>"
                 )
             else:
-                truth.state.episode = ""
+                truth.state.episode = _episode_hint
         else:
             truth.state.episode = ""
 
@@ -181,9 +259,8 @@ async def action_loop_v3(
             truth.state.pinned_plan = current_plan.to_block()
 
         if truth.action_history:
-            # Skip plan_protocol injection when episode is active — it conflicts
-            # (plan_protocol encourages multi-step exploration, episode wants fast exit)
-            if not _episode_hint or round_idx > 2:
+            # Skip plan_protocol injection when episode is active and not yet complete
+            if not _episode_hint or (_ep_budget > 0 and _ep_executed >= _ep_budget):
                 plan_skill = _load_skill("plan_protocol")
                 if plan_skill and not truth.state.plan_protocol:
                     truth.state.plan_protocol = plan_skill
@@ -206,22 +283,50 @@ async def action_loop_v3(
         messages = truth.project()
 
         # ── Episode prefill: skip LLM on round 0 if we have a cached action ──
+        _from_episode = False
+        _stream_stopped = True  # default: not streamed (prefill or action-bearing)
         if round_idx == 0 and _episode_prefill:
             raw = _episode_prefill
+            _from_episode = True
             log.info("loop_v3 | round=0 EPISODE PREFILL (skipped LLM)")
         else:
-            # ── LLM 调用 ──
+            # ── Streaming LLM 调用 ──
             log.info("loop_v3 | round=%d msgs=%d elapsed=%.1fs", round_idx, len(messages), elapsed)
             _llm_t0 = time.time()
             try:
-                raw = await asyncio.wait_for(
-                    client.chat(
-                        messages=messages,
-                        model=orch.config.default_model.model,
-                        max_tokens=orch.config.default_model.max_tokens,
-                    ),
-                    timeout=120,
-                )
+                raw_parts = []
+                _stream_stopped = False
+                _pending_buf = ""  # buffer tokens when we see '<' until we confirm it's not a tag
+                async for token in client.chat_stream(
+                    messages=messages,
+                    model=orch.config.default_model.model,
+                    max_tokens=orch.config.default_model.max_tokens,
+                ):
+                    raw_parts.append(token)
+                    if _stream_stopped:
+                        continue
+                    _pending_buf += token
+                    if "<action" in _pending_buf or "<plan" in _pending_buf:
+                        _stream_stopped = True
+                        continue
+                    # Flush safe prefix, keep potential tag start buffered
+                    last_lt = _pending_buf.rfind("<")
+                    if last_lt == -1:
+                        orch._notify_chunk("assistant", _pending_buf)
+                        _pending_buf = ""
+                    elif last_lt == 0 and len(_pending_buf) < 8:
+                        pass  # keep buffering: could be start of <action or <plan
+                    elif last_lt > 0:
+                        orch._notify_chunk("assistant", _pending_buf[:last_lt])
+                        _pending_buf = _pending_buf[last_lt:]
+                    elif len(_pending_buf) >= 8:
+                        # buffered >= 8 chars starting with < but not matching tags → flush all
+                        orch._notify_chunk("assistant", _pending_buf)
+                        _pending_buf = ""
+                # Flush remaining buffer if not stopped
+                if not _stream_stopped and _pending_buf:
+                    orch._notify_chunk("assistant", _pending_buf)
+                raw = "".join(raw_parts)
             except asyncio.TimeoutError:
                 log.error("loop_v3 | round %d LLM timeout", round_idx)
                 exit_reason = "llm_timeout"
@@ -235,7 +340,9 @@ async def action_loop_v3(
             _usage = getattr(client, 'last_usage', None) or {}
             if hasattr(orch, '_slog'):
                 orch._slog("llm_call", "llm_response", duration_ms=_llm_ms,
+                           summary=f"round={round_idx} {len(raw)}chars {_llm_ms:.0f}ms",
                            data={"round_idx": round_idx,
+                                 "output_chars": len(raw),
                                  "prompt_tokens": _usage.get("prompt_tokens", 0),
                                  "completion_tokens": _usage.get("completion_tokens", 0),
                                  "total_tokens": _usage.get("total_tokens", 0)})
@@ -251,12 +358,32 @@ async def action_loop_v3(
             current_plan = new_plan
         reply_text, actions = parse_actions(raw)
 
+        # ── Episode action budget: hard cap ──
+        # When episode is active, allow at most episode_action_count actions total.
+        # Round 0 = prefill (1 action free). Round 1 = model's first LLM call (may add 1 more).
+        # Round 2+ = suppress any further actions, force summary path.
+        # Escape hatch: if actual output doesn't match episode sample, release the cap.
+        _episode_action_budget = orch.context.metadata.get("_episode_action_budget", 0)
+        if _episode_hint and actions and _episode_action_budget > 0:
+            executed_so_far = len(truth.action_history)
+            if executed_so_far >= _episode_action_budget:
+                _episode_stale = _check_episode_staleness(truth, orch)
+                if _episode_stale:
+                    log.info("loop_v3 | episode stale (output mismatch), releasing budget")
+                    orch.context.metadata["_episode_hint"] = ""
+                    orch.context.metadata["_episode_action_budget"] = 0
+                else:
+                    log.info("loop_v3 | episode budget exhausted (%d/%d), suppressing round %d actions",
+                             executed_so_far, _episode_action_budget, round_idx)
+                    actions = []
+
         # ── status=done → 终止 ──
         if current_plan and current_plan.status == "done":
             text = _strip_plan(reply_text or raw)
             if text:
-                for i in range(0, len(text), 20):
-                    orch._notify_chunk("assistant", text[i:i+20])
+                if _stream_stopped or _from_episode:
+                    for i in range(0, len(text), 20):
+                        orch._notify_chunk("assistant", text[i:i+20])
                 final_reply = text
                 if hasattr(orch, 'state'):
                     orch.state.add_ai_reply(text)
@@ -268,8 +395,9 @@ async def action_loop_v3(
         if not actions:
             text = _strip_plan(reply_text or raw)
             if text:
-                for i in range(0, len(text), 20):
-                    orch._notify_chunk("assistant", text[i:i+20])
+                if _stream_stopped or _from_episode:
+                    for i in range(0, len(text), 20):
+                        orch._notify_chunk("assistant", text[i:i+20])
                 final_reply = text
                 if hasattr(orch, 'state'):
                     orch.state.add_ai_reply(text)
@@ -280,35 +408,93 @@ async def action_loop_v3(
         # ── 不可逆检查 ──
         from educe.core.irreversibility import is_irreversible
         pending_confirm = [a for a in actions if is_irreversible(a)]
-        immediate = [a for a in actions if a not in pending_confirm]
 
         if pending_confirm:
             import json as _json_cf
             from educe.core.message import Message, MessageType
-            confirm_items = [{"type": a.type, "params": a.params, "name": a.name,
-                              "display": f"{a.type}: {a.params[:60]}"} for a in pending_confirm]
-            orch.context.metadata["_pending_actions"] = confirm_items
+            # Save ALL actions from this turn (atomic unit of model intent)
+            all_items = [{"type": a.type, "params": a.params, "name": a.name,
+                          "display": f"{a.type}: {a.params[:60]}"} for a in actions]
+            confirm_display = [{"type": a.type, "params": a.params, "name": a.name,
+                                "display": f"{a.type}: {a.params[:60]}"} for a in pending_confirm]
+            orch.context.metadata["_pending_actions"] = all_items
+            orch.context.metadata["_pending_confirm_display"] = confirm_display
             orch.context.metadata["_pending_user_input"] = user_input
+            orch.context.metadata["_pending_reply_text"] = _strip_plan(reply_text or "")
+            # Show user only the irreversible ones for confirmation
             confirm_msg = Message(type=MessageType.SYSTEM, sender="system", receiver="user",
-                content="__ACTION_CONFIRM__" + _json_cf.dumps(confirm_items, ensure_ascii=False))
+                content="__ACTION_CONFIRM__" + _json_cf.dumps(confirm_display, ensure_ascii=False))
             orch._notify(confirm_msg)
             return {"final_reply": "", "reason": "confirm_pending", "rounds": round_idx}
 
         # ── 执行 actions ──
-        truth.add_agent(raw, action_type=immediate[0].type if immediate else "",
-                        action_target=immediate[0].params.split("\n")[0][:60] if immediate else "")
+        truth.add_agent(raw, action_type=actions[0].type if actions else "",
+                        action_target=actions[0].params.split("\n")[0][:200] if actions else "")
 
-        for action in immediate:
+        for action in actions:
+            orch.context.metadata["_current_from_episode"] = _from_episode
+            _act_t0 = time.time()
             result = await orch._execute_action(action, user_input,
                                                orch.context.metadata.get("_transcript"))
-            _emit_action_detail(orch, action, result, round_idx)
+            _act_ms = (time.time() - _act_t0) * 1000
+            _emit_action_detail(orch, action, result, round_idx, from_episode=_from_episode)
+            if hasattr(orch, '_slog'):
+                orch._slog("tool_call", action.type,
+                           summary=f"{action.type}: {action.params[:40]}, success={result.get('success')}"[:80],
+                           data={"cmd": action.params[:60], "success": result.get("success"),
+                                 "exit_code": result.get("exit_code"), "duration_ms": _act_ms})
 
-            output = result.get("output", "")[:500]
+            # Unified exit signal: any action can terminate the loop via _exit_loop
+            if result.get("_exit_loop"):
+                exit_reason = "finish"
+                final_reply = result.get("output", "")
+                if final_reply:
+                    orch._notify_chunk("assistant", final_reply)
+                    if hasattr(orch, 'state'):
+                        orch.state.add_ai_reply(final_reply)
+                break
+
+            output = result.get("output", "")[:10000]
             success = result.get("success", False)
 
-            truth.add_tool_result(
-                f"[系统] {'✓' if success else '✗'} {action.type} 结果：{output}",
-                success=success, action_type=action.type)
+            # Capture first successful output for episode staleness detection
+            if success and "_first_action_output" not in orch.context.metadata:
+                orch.context.metadata["_first_action_output"] = output[:300]
+
+            # ═══ Response Frame Replay: skip LLM entirely if we have a cached frame ═══
+            if success and _from_episode and round_idx == 0:
+                _resp_frame = orch.context.metadata.get("_episode_response_frame", "")
+                if _resp_frame and "{OUTPUT_0}" in _resp_frame:
+                    # Substitute actual output into the frame
+                    _framed_reply = _resp_frame.replace("{OUTPUT_0}", output.strip()[:2000])
+                    for i in range(0, len(_framed_reply), 20):
+                        orch._notify_chunk("assistant", _framed_reply[i:i+20])
+                    final_reply = _framed_reply
+                    if hasattr(orch, 'state'):
+                        orch.state.add_ai_reply(_framed_reply)
+                    exit_reason = "frame_replay"
+                    log.info("loop_v3 | FRAME REPLAY: skipped all LLM calls (full episode replay)")
+                    break
+                elif _resp_frame and "{OUTPUT_0}" not in _resp_frame:
+                    # Static frame (no dynamic output needed)
+                    for i in range(0, len(_resp_frame), 20):
+                        orch._notify_chunk("assistant", _resp_frame[i:i+20])
+                    final_reply = _resp_frame
+                    if hasattr(orch, 'state'):
+                        orch.state.add_ai_reply(_resp_frame)
+                    exit_reason = "frame_replay"
+                    log.info("loop_v3 | STATIC FRAME REPLAY: zero LLM calls")
+                    break
+
+            # Enrich failed results with recovery hints
+            tool_msg = f"[系统] {'✓' if success else '✗'} {action.type} 结果：{output}"
+            if not success:
+                from educe.core.result_enricher import enrich_failure
+                hint = enrich_failure(action.type, action.params, output, result.get("exit_code", 1))
+                if hint:
+                    tool_msg = f"{tool_msg}\n{hint}"
+
+            truth.add_tool_result(tool_msg, success=success, action_type=action.type)
 
             # cwd 跟踪
             if success and hasattr(orch, 'session_env'):
@@ -323,8 +509,29 @@ async def action_loop_v3(
                     intent={"cmd": action.params[:60]},
                     outcome={"exit_code": result.get("exit_code", 0)})
 
-        # "说了再做"
-        if reply_text:
+        # If an action signaled loop exit, break outer loop
+        if exit_reason == "finish":
+            break
+
+        # Convergence guard: if most recent actions are failing, force exit
+        recent_results = [r for r in truth.records if r.kind == RecordKind.TOOL_RESULT]
+        if len(recent_results) >= 5:
+            last_5 = recent_results[-5:]
+            fail_count = sum(1 for r in last_5 if not r.success)
+            if fail_count >= 4:
+                log.warning("loop_v3 | %d/5 recent actions failed, forcing exit", fail_count)
+                # Extract last error for a useful message
+                last_err = next((r.content for r in reversed(last_5) if not r.success), "")
+                err_hint = last_err.split('\n')[-1][:100] if last_err else ""
+                final_reply = f"多次尝试未成功。{err_hint}\n\n可能需要安装额外工具或换一种方式实现。"
+                orch._notify_chunk("assistant", final_reply)
+                if hasattr(orch, 'state'):
+                    orch.state.add_ai_reply(final_reply)
+                exit_reason = "consecutive_failures"
+                break
+
+        # "说了再做" — only push if not already streamed to frontend
+        if reply_text and _stream_stopped:
             clean = _strip_plan(reply_text)
             if clean:
                 for i in range(0, len(clean), 20):
@@ -365,6 +572,20 @@ async def action_loop_v3(
     if final_reply:
         orch.conversation.add_assistant(final_reply)
 
+    # Write loop stats back to metadata (for request_complete savings + episode saving)
+    orch.context.metadata["_last_loop_rounds"] = truth.round_idx
+    orch.context.metadata["_render_hint"] = _classify_from_actions(truth)
+    orch.context.metadata["_action_history"] = truth.action_history
+    orch.context.metadata["_llm_call_count"] = truth.round_idx + 1
+    orch.context.metadata["_last_final_reply"] = final_reply or ""
+    orch.context.metadata["_exit_reason"] = exit_reason
+
+    # ── Adaptation Log: emit quiet self-narration of what happened ──
+    _emit_adaptation_log(orch, truth, exit_reason, _original_episode_hint, _episode_prefill)
+
+    # ── Serendipity: async insight discovery (never blocks return) ──
+    _fire_serendipity(orch, truth, user_input)
+
     return {
         "final_reply": final_reply,
         "reason": exit_reason,
@@ -372,7 +593,32 @@ async def action_loop_v3(
     }
 
 
-def _emit_action_detail(orch, action, result, round_idx):
+def _classify_from_actions(truth: ConversationTruth) -> str:
+    """Infer render_hint from the actions that produced the response.
+
+    Uses action commands (ground truth) not response text (fragile keywords).
+    The actions ARE the semantic signal — sysctl means system info, git means repo.
+    """
+    action_cmds = " ".join(
+        r.action_target for r in truth.records
+        if r.kind == RecordKind.AGENT_TURN and r.action_target
+    ).lower()
+
+    if not action_cmds:
+        return ""
+
+    # Action-derived classification (what tools were used = what type of report)
+    sys_signals = ("sysctl", "hw.memsize", "cpu", "meminfo", "df ", "diskutil", "uname")
+    git_signals = ("git log", "git branch", "git status", "git show", "git rev-list")
+
+    if any(s in action_cmds for s in sys_signals):
+        return "system_info"
+    if any(s in action_cmds for s in git_signals):
+        return "git_stats"
+    return ""
+
+
+def _emit_action_detail(orch, action, result, round_idx, from_episode=False):
     import json as _json
     try:
         from educe.core.message import Message, MessageType
@@ -382,9 +628,134 @@ def _emit_action_detail(orch, action, result, round_idx):
             "name": action.type,
             "summary": f"{action.type} {action.params[:60]}",
             "success": result.get("success", False),
+            "from_episode": from_episode,
         }
         msg = Message(type=MessageType.SYSTEM, sender="system", receiver="user",
                       content="__TOOL_EVENT__" + _json.dumps(evt, ensure_ascii=False))
         orch._notify(msg)
     except Exception:
         pass
+
+
+def _emit_adaptation_log(orch, truth, exit_reason, episode_hint, episode_prefill):
+    """Emit a quiet, single-line narration of the system's cognitive process.
+
+    Synthesizes what happened — episode use, staleness adaptation, novel paths,
+    ablation shortcuts — into a terse 3rd-person past-tense line.
+    Only emits when something narratively interesting occurred.
+    """
+    import json as _json_al
+    try:
+        from educe.core.message import Message, MessageType
+
+        meta = orch.context.metadata
+        rounds = truth.round_idx
+        had_episode = bool(episode_hint)
+        used_prefill = bool(episode_prefill)
+        stale_escaped = not meta.get("_episode_hint", "") and had_episode
+        budget = meta.get("_episode_action_budget", 0)
+        baseline = meta.get("_episode_baseline_llm_calls", 0)
+        action_count = len(truth.action_history)
+
+        # Build narrative fragments
+        fragments = []
+
+        if had_episode and stale_escaped:
+            # Staleness escape: the system tried an episode but adapted
+            fragments.append("Tried known approach")
+            fragments.append("detected environment drift")
+            fragments.append("fell back to exploration")
+        elif had_episode and used_prefill and rounds <= 1:
+            # Perfect recall: single-shot from memory
+            fragments.append("Recognized task")
+            fragments.append("applied cached solution directly")
+        elif had_episode and rounds <= budget and exit_reason == "done":
+            # Episode guided to completion within budget
+            fragments.append("Recalled prior solution")
+            if baseline and rounds < baseline:
+                fragments.append(f"completed in {rounds}r vs baseline {baseline}r")
+            else:
+                fragments.append(f"completed in {rounds} round{'s' if rounds != 1 else ''}")
+        elif not had_episode and action_count == 1 and exit_reason == "done":
+            # Novel task, solved in one shot — nothing to narrate
+            pass
+        elif not had_episode and rounds >= 4:
+            # Hard exploration — note the effort
+            failures = sum(1 for r in truth.records
+                          if r.kind == RecordKind.TOOL_RESULT and r.success is False)
+            if failures > 0:
+                fragments.append(f"Explored {rounds} rounds")
+                fragments.append(f"recovered from {failures} dead end{'s' if failures != 1 else ''}")
+            # else: routine multi-step, not interesting enough to narrate
+
+        # Only emit if there's something worth saying
+        if not fragments:
+            return
+
+        narrative = " · ".join(fragments)
+        evt = {
+            "event": "adaptation_log",
+            "narrative": narrative,
+            "had_episode": had_episode,
+            "stale_escaped": stale_escaped,
+            "rounds": rounds,
+        }
+        msg = Message(type=MessageType.SYSTEM, sender="system", receiver="user",
+                      content="__TOOL_EVENT__" + _json_al.dumps(evt, ensure_ascii=False))
+        orch._notify(msg)
+    except Exception:
+        pass
+
+
+def _fire_serendipity(orch, truth: ConversationTruth, user_input: str):
+    """Fire-and-forget: harvest trace, discover insight, push via WS if valuable."""
+    try:
+        from educe.core.serendipity import ExecutionTrace, discover_insight, should_surface
+
+        # Harvest execution trace from ConversationTruth records
+        trace = ExecutionTrace(user_intent=user_input)
+        for rec in truth.records:
+            if rec.kind == RecordKind.TOOL_RESULT:
+                cmd_hint = rec.action_target or ""
+                trace.commands.append({
+                    "cmd": cmd_hint,
+                    "stdout": rec.text[:600] if rec.text else "",
+                    "stderr": "",
+                })
+
+        if not trace.commands:
+            return
+
+        # Get model client
+        model_cfg = orch.config.default_model
+        from educe.models.router import ModelClient
+        client = ModelClient(api_key=model_cfg.api_key, base_url=model_cfg.base_url)
+
+        async def _run():
+            # Context-validity: only surface if this is still the active request
+            _ctx_id = orch.context.metadata.get("_last_request_input", "")
+            insight = await discover_insight(trace, client, model_cfg.model)
+            # Check context hasn't moved on (user sent another message)
+            if orch.context.metadata.get("_last_request_input", "") != _ctx_id:
+                log.debug("serendipity | stale context, discarding insight")
+                return
+            if should_surface(insight):
+                import json as _js
+                evt = {
+                    "type": "tool_event",
+                    "event": "serendipity_insight",
+                    "insight": insight.insight,
+                    "offer": insight.offer,
+                    "severity": insight.severity,
+                    "confidence": insight.confidence,
+                }
+                msg = Message(type=MessageType.SYSTEM, sender="system", receiver="user",
+                              content="__TOOL_EVENT__" + _js.dumps(evt, ensure_ascii=False))
+                orch._notify(msg)
+                log.info("serendipity | surfaced: %s (conf=%.2f)", insight.insight[:60], insight.confidence)
+
+        # Fire and forget — never block
+        loop = asyncio.get_event_loop()
+        loop.create_task(_run())
+    except Exception as e:
+        log.debug("serendipity fire failed: %s", str(e)[:100])

@@ -317,6 +317,10 @@ class UnifiedKnowledgeStore:
         ), reverse=True)
         return pool[:max_candidates]
 
+    def has_candidates(self, query: str = "") -> bool:
+        """Quick check if there are any knowledge entries worth recalling."""
+        return len(self._catalog) > 0
+
     def get_entry(self, entry_id: str) -> KnowledgeEntry | None:
         path = self.entries_dir / f"{entry_id}.json"
         if not path.exists():

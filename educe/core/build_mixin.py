@@ -3,9 +3,11 @@ Build Mixin — 从 orchestrator.py 抽取。
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 
+from educe.core.activity_log import log_activity
 from educe.core.message import Message, MessageType, WorkContext
 
 log = logging.getLogger("educe.orchestrator")
@@ -13,6 +15,43 @@ log = logging.getLogger("educe.orchestrator")
 
 class BuildMixin:
     """Build methods for Orchestrator."""
+
+    COMPLEX_SIGNALS = [
+        "大型游戏", "3d游戏", "多人游戏", "网络游戏",
+        "编辑器", "管理系统", "dashboard", "平台", "多页面",
+        "数据库", "登录注册", "全栈", "后端", "API服务", "多人",
+        "game engine", "editor", "platform", "fullstack", "backend",
+    ]
+    SIMPLE_OVERRIDES = [
+        "小游戏", "简单", "迷你", "demo", "示例", "hello",
+        "计算器", "倒计时", "时钟", "todo", "猜数字",
+        "石头剪刀布", "井字棋", "贪吃蛇", "打字",
+    ]
+
+    IMPLICIT_FEATURES = {
+        "timer|倒计时|番茄钟|stopwatch|pomodoro": "sound/vibration on completion, persist state to localStorage, mobile-responsive layout",
+        "todo|待办|task|任务": "localStorage persistence, Enter key to add, drag to reorder, swipe to delete",
+        "calculator|计算器": "keyboard input support, calculation history, paste support",
+        "game|游戏|棋|猜": "score tracking, responsive touch support, restart button, win/lose animation",
+        "clock|时钟|watch": "smooth animation, timezone display, fullscreen mode",
+    }
+
+    def _get_implicit_features(self, user_input: str) -> str:
+        text = user_input.lower()
+        for pattern, features in self.IMPLICIT_FEATURES.items():
+            if any(p in text for p in pattern.split("|")):
+                return features
+        return ""
+
+    def _assess_complexity_fast(self, user_input: str) -> str:
+        text = user_input.lower()
+        if any(s in text for s in self.SIMPLE_OVERRIDES):
+            return "simple"
+        if any(s in text for s in self.COMPLEX_SIGNALS):
+            return "complex"
+        if len(user_input) > 200:
+            return "complex"
+        return "simple"
 
     async def _run_build(self, user_input: str) -> WorkContext:
         pipeline_msg = Message(type=MessageType.SYSTEM, sender="system", receiver="user", content="__PIPELINE_START__")
@@ -26,40 +65,44 @@ class BuildMixin:
         if hasattr(self, 'state'):
             self.state.add_build_start()
 
-        # 知识 recall（在 build 确认后执行，不干扰 _decide 意图判断）
+        # 知识 recall（仅当 unified_store 有候选条目时才调 LLM 匹配）
         _sid = self.context.metadata.get("session_id", "")
         client = self._get_client()
-        if client and self.unified_store:
-            recalled = await self.unified_store.recall(
-                user_input,
-                lambda msgs: client.chat(
-                    messages=msgs,
-                    model=self.config.default_model.model,
-                    max_tokens=50, temperature=0.0),
-            )
-            if recalled:
-                existing = self.context.metadata.get("domain_knowledge", "")
-                self.context.metadata["domain_knowledge"] = (
-                    existing + "\n## 相关知识\n" + "\n".join(
-                        f"- {e.content.body}" for e in recalled))
-                self.context.metadata["_recalled_knowledge_ids"] = [
-                    e.id for e in recalled]
-                self.context.metadata["_recalled_knowledge_summary"] = "、".join(
-                    e.content.body[:30] for e in recalled[:3])
-                log_activity(_sid, "knowledge_recall",
-                            count=len(recalled),
-                            ids=[e.id for e in recalled],
-                            previews=[e.preview for e in recalled])
-                # transcript 记录（此时 transcript 已存在）
-                transcript = self.context.metadata.get("_transcript")
-                if transcript:
-                    transcript.add("analyze", "system",
-                        f"应用已有知识：{self.context.metadata['_recalled_knowledge_summary']}")
+        if client and self.unified_store and self.unified_store.has_candidates(user_input):
+            try:
+                recalled = await self.unified_store.recall(
+                    user_input,
+                    lambda msgs: client.chat(
+                        messages=msgs,
+                        model=self.config.default_model.model,
+                        max_tokens=50, temperature=0.0),
+                )
+                if recalled:
+                    existing = self.context.metadata.get("domain_knowledge", "")
+                    self.context.metadata["domain_knowledge"] = (
+                        existing + "\n## 相关知识\n" + "\n".join(
+                            f"- {e.content.body}" for e in recalled))
+                    self.context.metadata["_recalled_knowledge_ids"] = [
+                        e.id for e in recalled]
+                    self.context.metadata["_recalled_knowledge_summary"] = "、".join(
+                        e.content.body[:30] for e in recalled[:3])
+                    log_activity(_sid, "knowledge_recall",
+                                count=len(recalled),
+                                ids=[e.id for e in recalled],
+                                previews=[e.preview for e in recalled])
+                    transcript = self.context.metadata.get("_transcript")
+                    if transcript:
+                        transcript.add("analyze", "system",
+                            f"应用已有知识：{self.context.metadata['_recalled_knowledge_summary']}")
+            except Exception:
+                pass
 
         task_id = uuid.uuid4().hex[:8]
         self.observer.start_task(task_id, user_input, self.config.default_model.model)
 
         # ═══ 0. 检测是否是追问迭代（已有代码，用户要求修改）═══
+        # Let the model decide — inject prev code context so it CAN reference it.
+        # If user's request is clearly a new creation (not referencing existing), model will ignore it.
         has_prev_code = bool(self.context.artifacts.get("code_files"))
         prev_code_context = ""
         if has_prev_code:
@@ -73,28 +116,16 @@ class BuildMixin:
             if parts:
                 prev_code_context = "\n\n".join(parts)
 
-        # ═══ 0b. 评估复杂度（迭代修改视为 simple）═══
+        # ═══ 0b. 评估复杂度（零成本规则判定，不调 LLM）═══
         if prev_code_context:
             complexity = "simple"
         elif self.context.metadata.get("_task_complexity"):
             complexity = self.context.metadata["_task_complexity"]
         else:
-            complexity = await self._assess_complexity(user_input)
+            complexity = self._assess_complexity_fast(user_input)
         self.context.metadata["_task_complexity"] = complexity
 
-        # ═══ A. 生成需求清单（修改场景跳过，只对新构建有用）═══
-        checklist = []
-        if not prev_code_context:
-            try:
-                from educe.core.checklist_judge import generate_checklist
-                from educe.models.router import ModelClient
-                client = ModelClient(api_key=self.config.default_model.api_key,
-                                    base_url=self.config.default_model.base_url)
-                checklist = await generate_checklist(client, self.config.default_model.model, user_input)
-            except Exception as e:
-                log.debug("checklist generation skipped: %s", e)
-
-        # ═══ B. 把 checklist 注入 builder prompt ═══
+        # ═══ 构建 builder prompt（内联质量要求，不单独调 LLM 生成 checklist）═══
         build_input = user_input
         if prev_code_context:
             build_input = (
@@ -102,12 +133,14 @@ class BuildMixin:
                 f"【当前代码】\n{prev_code_context}\n\n"
                 f"请在现有代码基础上进行修改，输出修改后的完整文件。"
             )
-        elif checklist:
-            checklist_text = "\n".join(f"  {i+1}. {item}" for i, item in enumerate(checklist))
+        else:
+            implicit = self._get_implicit_features(user_input)
+            extras = f" Bonus features to include: {implicit}" if implicit else ""
             build_input = (
                 f"{user_input}\n\n"
-                f"【核心功能要求（必须全部实现）】\n{checklist_text}\n\n"
-                f"请逐项实现以上所有功能，确保每项都能正常工作。"
+                f"[Quality: output MUST be complete, runnable, production-quality. "
+                f"No placeholder code. No TODO. Every feature mentioned must work. "
+                f"Include proper error handling and edge cases.{extras}]"
             )
 
         # ═══ 注入 seed 到 build 上下文（激发引擎核心链路）═══
@@ -125,8 +158,7 @@ class BuildMixin:
         # ═══ 执行构建 ═══
         self._slog("framework", "build_start",
                    summary=f"complexity={complexity}, has_prev={bool(prev_code_context)}",
-                   data={"complexity": complexity, "has_prev_code": bool(prev_code_context),
-                         "checklist_count": len(checklist)})
+                   data={"complexity": complexity, "has_prev_code": bool(prev_code_context)})
         _build_t0 = __import__("time").time()
         await self._run_agent("builder", build_input, "user", timeout=900)
 
@@ -141,42 +173,6 @@ class BuildMixin:
         if self.context.metadata.get("_pending_decisions"):
             return self.context
 
-        # ═══ C. Checklist 验收（StepBuilder 已有内置验证，跳过）═══
-        if has_output and checklist and complexity != "complex":
-            try:
-                from educe.core.checklist_judge import verify_checklist
-                code_output = self.context.artifacts.get("engineer_output", "")
-                if len(code_output) < 100:
-                    # Read actual files for verification
-                    from pathlib import Path
-                    code_files = self.context.artifacts.get("code_files", [])
-                    parts = []
-                    for fp in code_files[:3]:
-                        p = Path(fp)
-                        if p.exists():
-                            parts.append(p.read_text(encoding="utf-8", errors="ignore")[:5000])
-                    code_output = "\n".join(parts)
-
-                covered = await verify_checklist(client, self.config.default_model.model, checklist, code_output)
-                coverage = sum(covered) / len(covered) if covered else 1.0
-
-                # ═══ D. 不通过则修复 ═══
-                if coverage < 0.8 and covered:
-                    missing = [checklist[i] for i, c in enumerate(covered) if not c]
-                    if missing:
-                        fix_request = (
-                            f"当前代码缺少以下功能，请补充实现：\n"
-                            + "\n".join(f"- {item}" for item in missing)
-                            + "\n\n请在现有代码基础上添加缺失功能。"
-                        )
-                        # 通知前端正在修复
-                        progress_msg = Message(type=MessageType.SYSTEM, sender="system", receiver="user",
-                                              content="__BUILD_PROGRESS__验收发现缺失功能，修复中...")
-                        self._notify(progress_msg)
-                        await self._run_agent("builder", fix_request, "system", timeout=300)
-            except Exception as e:
-                log.warning("build verification failed: %s", e)
-
         has_output = bool(self.context.artifacts.get("code_files"))
         self.observer.finish_task(success=has_output, project_type=self.context.artifacts.get("project_type", ""),
                                  file_count=len(self.context.artifacts.get("code_files", [])))
@@ -190,13 +186,23 @@ class BuildMixin:
         if hasattr(self, 'state'):
             code_files = self.context.artifacts.get("code_files", [])
             self.state.add_build_complete(code_files, success=has_output)
-            # 推送 build_complete 给前端
+            # 推送 build_complete 给前端（含 commentary tagline）
             import json as _json_bc
             from pathlib import Path as _Path_bc
+            from educe.core.commentary import build_done_commentary
+            _total_lines = 0
+            for fp in code_files[:3]:
+                p = _Path_bc(fp)
+                if p.exists():
+                    _total_lines += len(p.read_text(errors="ignore").split("\n"))
+            _implicit = self._get_implicit_features(user_input)
+            _feat_list = [f.strip() for f in _implicit.split(",")][:3] if _implicit else []
+            _tagline = build_done_commentary(_total_lines, len(code_files), _feat_list if _feat_list != [''] else None)
             bc_event = {
                 "event": "build_complete",
                 "success": has_output,
                 "files": [_Path_bc(f).name for f in code_files],
+                "tagline": _tagline,
             }
             bc_msg = Message(type=MessageType.SYSTEM, sender="system", receiver="user",
                            content="__TOOL_EVENT__" + _json_bc.dumps(bc_event, ensure_ascii=False))

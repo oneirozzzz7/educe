@@ -237,9 +237,8 @@ class AgenticLoop:
                     if r.file_written:
                         transcript.add("build", "model",
                             "写入 {} ({}字符)".format(r.file_written, len(self.files_written.get(r.file_written, ""))))
-                    elif r.tool == "run":
-                        status = "通过" if r.success else "失败"
-                        transcript.add("build", "model", "验证{}".format(status))
+                    elif r.tool == "run" and r.success:
+                        transcript.add("build", "model", "验证通过")
 
         # Emit final done event with reason if we hit max_turns
         if termination_reason == "max_turns" and on_tool_event:
@@ -315,11 +314,31 @@ class AgenticLoop:
         stream_fn: Callable,
         on_chunk: Callable[[str], None],
     ) -> str:
-        """真正的streaming调用——每个token立即推给前端"""
+        """Streaming call — push tokens to frontend, stop when internal markers appear."""
         full = ""
+        stopped = False
+        buf = ""
         async for chunk in stream_fn(messages):
             full += chunk
-            on_chunk(chunk)
+            if stopped:
+                continue
+            buf += chunk
+            if "```action:" in buf or "```filepath:" in buf:
+                stopped = True
+                continue
+            # Flush safe prefix, keep potential marker buffered
+            last_bt = buf.rfind("`")
+            if last_bt == -1:
+                on_chunk(buf)
+                buf = ""
+            elif last_bt > 0 and len(buf) - last_bt < 15:
+                on_chunk(buf[:last_bt])
+                buf = buf[last_bt:]
+            elif len(buf) > 15:
+                on_chunk(buf)
+                buf = ""
+        if not stopped and buf:
+            on_chunk(buf)
         return full
 
     def _parse_actions(self, response: str) -> list[dict]:

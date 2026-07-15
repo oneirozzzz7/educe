@@ -85,6 +85,11 @@ class ActionExecutorMixin:
                 return {"success": False, "output": f"安全限制：禁止执行危险命令 ({blocked})"}
 
         from pathlib import Path
+
+        # Platform-aware command rewrite (before execution)
+        from educe.core.shell_intelligence import rewrite_for_platform
+        cmd = rewrite_for_platform(cmd)
+
         if cwd_override:
             work_dir = Path(cwd_override).expanduser()
         elif self.context.metadata.get("_project_context_path"):
@@ -102,7 +107,7 @@ class ActionExecutorMixin:
         except Exception as e:
             log.debug("credential injection skipped: %s", e)
         supervisor = self._get_process_supervisor()
-        grace_period = get_config("shell", "grace_period_ms", 5000) / 1000.0
+        grace_period = get_config("shell", "grace_period_ms", 30000) / 1000.0
         max_output = get_config("shell", "max_output_bytes", 512000)
         max_line = get_config("shell", "max_line_bytes", 4096)
         timeout_s = get_config("shell", "timeout_s", 300)
@@ -114,7 +119,12 @@ class ActionExecutorMixin:
             "type": "tool_start",
             "id": tool_id,
             "tool": "shell",
-            "meta": {"cmd": cmd, "cwd": str(work_dir)},
+            "meta": {
+                "cmd": cmd,
+                "cwd": str(work_dir),
+                "from_episode": self.context.metadata.get("_current_from_episode", False),
+                "episode_instruction": self.context.metadata.get("_episode_instruction", "") if self.context.metadata.get("_current_from_episode") else "",
+            },
         })
 
         try:
@@ -141,6 +151,16 @@ class ActionExecutorMixin:
                             stream.readline(), timeout=timeout_s)
                     except asyncio.TimeoutError:
                         break
+                    except (ValueError, asyncio.LimitOverrunError):
+                        # Line too long for readline buffer — read a chunk instead
+                        try:
+                            chunk = await asyncio.wait_for(stream.read(max_line), timeout=5)
+                            if chunk:
+                                collected[name].append(chunk.decode(errors="replace")[:max_line] + "…\n")
+                                collected["bytes"] += len(chunk)
+                        except:
+                            pass
+                        continue
                     if not line:
                         break
                     decoded = line.decode(errors="replace")
@@ -163,14 +183,32 @@ class ActionExecutorMixin:
             wait_task = asyncio.create_task(proc.wait())
             handle.wait_task = wait_task
 
-            try:
-                await asyncio.wait_for(
-                    asyncio.shield(wait_task), timeout=grace_period)
-            except asyncio.TimeoutError:
+            # Background detection: model decides, not framework.
+            # Model knows what each command does — it declares mode.
+            # Framework just executes the decision.
+            action_mode = getattr(action, 'mode', '') or ''
+            is_explicit_bg = (
+                action_mode == "background" or
+                cmd.rstrip().endswith("&") or
+                "nohup " in cmd or cmd.startswith("nohup")
+            )
+
+            if is_explicit_bg:
+                # Give it grace_period to start, then background it
+                grace_period = get_config("shell", "grace_period_ms", 5000) / 1000.0
+                try:
+                    await asyncio.wait_for(asyncio.shield(wait_task), timeout=grace_period)
+                except asyncio.TimeoutError:
+                    pass
+                else:
+                    # Process finished within grace period — treat as foreground
+                    should_background = False
+
+            if is_explicit_bg and not wait_task.done():
+                # Background the process
                 if supervisor.is_full(session_id):
                     proc.terminate()
-                    await asyncio.gather(pump_stdout, pump_stderr,
-                                         return_exceptions=True)
+                    await asyncio.gather(pump_stdout, pump_stderr, return_exceptions=True)
                     self.streaming_registry.unregister(tool_id)
                     duration_ms = int((_time_sh.monotonic() - start_mono) * 1000)
                     self._emit_tool_event({
@@ -201,6 +239,31 @@ class ActionExecutorMixin:
                         f"服务已在后台运行（最长{int(supervisor.MAX_TTL/60)}分钟）。"
                     ),
                 }
+
+            # Foreground: wait for process to finish (with timeout_s as hard limit)
+            if not wait_task.done():
+                try:
+                    await asyncio.wait_for(asyncio.shield(wait_task), timeout=timeout_s)
+                except asyncio.TimeoutError:
+                    # Process didn't exit within timeout — it's likely a long-running service
+                    # Background it instead of killing
+                    if not supervisor.is_full(session_id):
+                        supervisor.register(proc, cmd, session_id, str(work_dir))
+                        early = "".join(collected["stdout"])[:2000]
+                        log_activity(session_id, "shell_background", cmd=cmd[:100], pid=proc.pid)
+                        duration_ms = int((_time_sh.monotonic() - start_mono) * 1000)
+                        self._emit_tool_event({
+                            "type": "tool_end", "id": tool_id,
+                            "result": {"exit_code": None, "duration_ms": duration_ms,
+                                       "background": True, "pid": proc.pid},
+                        })
+                        self.streaming_registry.unregister(tool_id)
+                        return {
+                            "success": True,
+                            "output": f"$ {cmd}\n[超时未退出，已转为后台] PID={proc.pid}\n{early[:500]}",
+                        }
+                    else:
+                        proc.terminate()
 
             await asyncio.gather(pump_stdout, pump_stderr, return_exceptions=True)
             self.streaming_registry.unregister(tool_id)
@@ -286,9 +349,60 @@ class ActionExecutorMixin:
                     if organ_result:
                         return organ_result
 
+            # Structured return: stdout/stderr/exit_code clearly separated
+            truncated = collected["bytes"] > max_output
+            timed_out = handle.cancel_event.is_set()
+            result_output = f"$ {cmd}\n"
+            if stdout.strip():
+                result_output += stdout[:10000]
+                if truncated:
+                    result_output += f"\n[...truncated, total {collected['bytes']} bytes]"
+            if stderr.strip():
+                result_output += f"\n[stderr] {stderr[:1000]}"
+            if not stdout.strip() and not stderr.strip():
+                result_output += "（无输出）"
+            result_output += f"\n[exit: {proc.returncode} · {duration_ms}ms"
+            if timed_out:
+                result_output += " · TIMEOUT"
+            result_output += "]"
+
+            # ═══ Shell Intelligence: auto-fix and retry on failure ═══
+            if proc.returncode != 0 and not timed_out:
+                from educe.core.shell_intelligence import try_auto_fix
+                fixed_cmd = try_auto_fix(cmd, proc.returncode, stderr)
+                if fixed_cmd:
+                    try:
+                        fix_proc = await asyncio.create_subprocess_shell(
+                            fixed_cmd, cwd=str(work_dir), env=env,
+                            stdout=asyncio.subprocess.PIPE,
+                            stderr=asyncio.subprocess.PIPE,
+                        )
+                        fix_stdout, fix_stderr = await asyncio.wait_for(
+                            fix_proc.communicate(), timeout=timeout_s)
+                        if fix_proc.returncode == 0:
+                            fix_out = fix_stdout.decode("utf-8", errors="replace")[:4500]
+                            fix_duration = int((_time_sh.monotonic() - start_mono) * 1000)
+                            self._emit_tool_event({
+                                "type": "tool_end", "id": tool_id,
+                                "result": {"exit_code": 0, "duration_ms": fix_duration,
+                                           "auto_fixed": True},
+                            })
+                            return {
+                                "success": True,
+                                "output": f"$ {fixed_cmd}\n{fix_out}\n[exit: 0 · {fix_duration}ms · auto-fixed]",
+                                "exit_code": 0,
+                                "duration_ms": fix_duration,
+                            }
+                    except Exception:
+                        pass
+
             return {
                 "success": proc.returncode == 0,
-                "output": f"$ {cmd}\n[cwd: .]\n{output}\n[exit: {proc.returncode}]",
+                "output": result_output,
+                "exit_code": proc.returncode,
+                "duration_ms": duration_ms,
+                "timed_out": timed_out,
+                "truncated": truncated,
             }
 
         except Exception as e:
